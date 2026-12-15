@@ -151,8 +151,8 @@ export default function AccessDetail() {
               <DL label="Access Type" value={r.AccessType || '—'} />
               <DL label="Project / App" value={r.Project || '—'} />
               <DL label="Environment" value={r.Environment || '—'} />
-              <DL label="User / Resource" value={r.UserResource} />
-              <DL label="Permission Needed" value={r.Permission} />
+              <DL label={r.AccessType === 'Application' ? 'Application / Resource' : 'User / Resource'} value={r.UserResource} />
+              <DL label={r.AccessType === 'Application' ? 'Application Purpose' : 'Permission Needed'} value={r.Permission} />
               <DL label="Expiry Date" value={r.ExpiryDate || 'No expiry'} />
               <DL label="Reason" value={r.Reason} span />
             </dl>

@@ -1187,10 +1187,14 @@ def handle_create_access(db: Session, body: dict, ctx: Ctx) -> dict:
     f = body.get("fields") or {}
     _require_fields(f, [
         ("accessType", "Access Type"), ("project", "Project / App"),
-        ("environment", "Environment"), ("userResource", "User / Resource"),
-        ("permission", "Access Level"), ("reason", "Reason"),
+        ("environment", "Environment"), ("permission", "Access Level"), ("reason", "Reason"),
         ("expiryDate", "Expiry Date"),
     ])
+    if (
+        str(f.get("accessType") or "").strip().lower() != "application"
+        and not str(f.get("userResource") or "").strip()
+    ):
+        raise ApiError("User / Resource is required.")
     _require_not_past_date(f.get("expiryDate"), "Expiry Date")
     send_email = _email_choice(body)   # access e-mail is mandatory
 

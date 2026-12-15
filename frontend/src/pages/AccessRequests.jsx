@@ -42,7 +42,6 @@ const ACCESS_TYPES = [
   'Server / EC2',
   'Kubernetes',
   'CI/CD',
-  'Application',
   'Monitoring',
   'Cloud Console',
   'Other'
@@ -64,6 +63,14 @@ function addDaysToNowLocal(days) {
   future.setUTCDate(future.getUTCDate() + days);
   const pad = (value) => String(value).padStart(2, '0');
   return `${future.getUTCFullYear()}-${pad(future.getUTCMonth() + 1)}-${pad(future.getUTCDate())}`;
+}
+
+function daysBetweenDates(startDate, endDate) {
+  const toUtcDay = (value) => {
+    const [year, month, day] = value.split('-').map(Number);
+    return Date.UTC(year, month - 1, day);
+  };
+  return Math.round((toUtcDay(endDate) - toUtcDay(startDate)) / 86400000);
 }
 
 function getCurrentDateTime() {
@@ -285,7 +292,9 @@ export default function AccessRequests() {
 function emptyAccessForm() {
   return {
     accessType: '',
+    customAccessType: '',
     project: '',
+    otherProject: '',
     environment: DEFAULT_ENVIRONMENT,
     requestedDateTime: getCurrentDateTime(),
     userResource: '',
@@ -293,6 +302,7 @@ function emptyAccessForm() {
     customAccessLevel: '',
     durationDays: 7,
     customDays: '',
+    applicationPurpose: '',
     reason: '',
     expiryDate: addDaysToNowLocal(7)
   };
@@ -346,10 +356,13 @@ function CreateAccessModal({
   config
 }) {
   const toast = useToast();
+  const [requestKind, setRequestKind] = useState('');
 
   const [form, setForm] = useState({
     accessType: '',
+    customAccessType: '',
     project: '',
+    otherProject: '',
     environment: DEFAULT_ENVIRONMENT,
     requestedDateTime: getCurrentDateTime(),
     userResource: '',
@@ -357,6 +370,7 @@ function CreateAccessModal({
     customAccessLevel: '',
     durationDays: 7,
     customDays: '',
+    applicationPurpose: '',
     reason: '',
     expiryDate: addDaysToNowLocal(7)
   });
@@ -364,12 +378,13 @@ function CreateAccessModal({
   const email = useEmailNotify(open, { mandatory: true });
   const { user } = useAuth();
   const { people } = useEmailRecipients(open);
+  const applicationProject = form.project === '__other__' ? form.otherProject.trim() : form.project;
 
   const [loading, setLoading] = useState(false);
   const [writeNoticeOpen, setWriteNoticeOpen] = useState(false);
 
   // Read / Write: every Manager goes in To automatically (the server also guarantees this).
-  const isWrite = isWriteAccess(form.accessLevel);
+  const isWrite = requestKind === 'server' && isWriteAccess(form.accessLevel);
   const managers = useMemo(
     () => people.filter((p) => p.role === 'Manager' && p.id !== user?.id),
     [people, user?.id]
@@ -399,6 +414,7 @@ function CreateAccessModal({
   // Update current date/time whenever the modal is opened
   useEffect(() => {
     if (open) {
+      setRequestKind('');
       const currentDisplayDateTime = getCurrentDateTime();
 
       setForm(f => ({
@@ -431,6 +447,20 @@ function CreateAccessModal({
       ...f,
       customDays: value,
       expiryDate: days > 0 ? addDaysToNowLocal(days) : f.expiryDate
+    }));
+  }
+
+  function setExpiryDate(value) {
+    if (!value) {
+      set('expiryDate', '');
+      return;
+    }
+    const days = daysBetweenDates(getCurrentDateLocal(), value);
+    setForm(f => ({
+      ...f,
+      expiryDate: value,
+      durationDays: 'Custom',
+      customDays: String(days)
     }));
   }
 
@@ -473,17 +503,29 @@ function CreateAccessModal({
       return;
     }
 
-    if (!form.accessType) {
+    const isApplicationRequest = requestKind === 'application';
+
+    if (!isApplicationRequest && !form.accessType) {
       toast.error('Access Type is required.');
       return;
     }
 
-    if (!form.project) {
+    if (!isApplicationRequest && form.accessType === 'Other' && !form.customAccessType.trim()) {
+      toast.error('Please specify the access type.');
+      return;
+    }
+
+    if (isApplicationRequest && !form.applicationPurpose) {
+      toast.error('Please choose why this application is needed.');
+      return;
+    }
+
+    if (!(isApplicationRequest ? applicationProject : form.project)) {
       toast.error('Project / App is required.');
       return;
     }
 
-    if (!form.userResource.trim()) {
+    if (!isApplicationRequest && !form.userResource.trim()) {
       toast.error('User / Resource is required.');
       return;
     }
@@ -519,13 +561,21 @@ function CreateAccessModal({
     // "Access Level" is the structured replacement for the old free-text
     // "Permission Needed" field, so it's sent to the backend under the
     // same `permission` key the API/DB already expects.
-    const permission =
-      form.accessLevel === 'Custom'
+    const permission = isApplicationRequest
+      ? form.applicationPurpose
+      : form.accessLevel === 'Custom'
         ? `Custom - ${form.customAccessLevel.trim()}`
         : form.accessLevel;
 
     const payload = {
       ...form,
+      accessType: isApplicationRequest
+        ? 'Application'
+        : form.accessType === 'Other'
+          ? form.customAccessType.trim()
+          : form.accessType,
+      project: isApplicationRequest ? applicationProject : form.project,
+      userResource: isApplicationRequest ? applicationProject : form.userResource,
       permission
     };
 
@@ -547,7 +597,9 @@ function CreateAccessModal({
 
       setForm({
         accessType: '',
+        customAccessType: '',
         project: '',
+        otherProject: '',
         environment: DEFAULT_ENVIRONMENT,
         requestedDateTime: currentDisplayDateTime,
         userResource: '',
@@ -555,6 +607,7 @@ function CreateAccessModal({
         customAccessLevel: '',
         durationDays: 7,
         customDays: '',
+        applicationPurpose: '',
         reason: '',
         expiryDate: addDaysToNowLocal(7)
       });
@@ -569,28 +622,63 @@ function CreateAccessModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="New Access Request"
+      title={requestKind === 'server' ? 'Service Access Request' : requestKind === 'application' ? 'Cloudflare Application Access Request' : 'New Access Request'}
       variant="brand"
       footer={
-        <EmailNotifyFooter email={email} open={open} application={form.project}>
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="secondary" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" form="access-request-form" loading={loading}>
-              Submit Request
-            </Button>
+        requestKind ? (
+          <EmailNotifyFooter email={email} open={open} application={applicationProject}>
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="secondary" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button type="submit" form="access-request-form" loading={loading}>
+                Submit Request
+              </Button>
+            </div>
+          </EmailNotifyFooter>
+        ) : (
+          <div className="flex justify-end">
+            <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
           </div>
-        </EmailNotifyFooter>
+        )
       }
     >
+      {!requestKind ? (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <button
+            type="button"
+            onClick={() => setRequestKind('server')}
+            className="rounded-xl border border-ink-200 p-6 text-left transition hover:border-brand-400 hover:bg-brand-50 focus:outline-none focus:ring-2 focus:ring-brand-500"
+          >
+            <span className="block text-base font-semibold text-ink-900">Service Access Request</span>
+            <span className="mt-1 block text-sm text-ink-500">Request access to a server, database, cloud service, or other resource.</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setRequestKind('application')}
+            className="rounded-xl border border-ink-200 p-6 text-left transition hover:border-brand-400 hover:bg-brand-50 focus:outline-none focus:ring-2 focus:ring-brand-500"
+          >
+            <span className="block text-base font-semibold text-ink-900">Cloudflare Application Access Request</span>
+            <span className="mt-1 block text-sm text-ink-500">Request Cloudflare access to an application for testing or application use.</span>
+          </button>
+        </div>
+      ) : (
       <form
         id="access-request-form"
         className="space-y-4"
         onSubmit={submit}
       >
-        {/* First row */}
-        <div className="grid grid-cols-3 gap-3">
+        <button
+          type="button"
+          onClick={() => setRequestKind('')}
+          className="text-sm font-medium text-brand-700 hover:text-brand-900"
+        >
+          ← Choose a different request type
+        </button>
+
+        {requestKind === 'server' ? (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
 
           {/* Access Type */}
           <Field
@@ -671,7 +759,19 @@ function CreateAccessModal({
             </select>
           </Field>
 
-        </div>
+          </div>
+
+        {form.accessType === 'Other' && (
+          <Field label="Specify Access Type" required>
+            <input
+              required
+              value={form.customAccessType}
+              onChange={(e) => set('customAccessType', e.target.value)}
+              placeholder="Enter the access type"
+              className={inputCls}
+            />
+          </Field>
+        )}
 
         {/* User / Resource */}
         <Field
@@ -687,6 +787,50 @@ function CreateAccessModal({
             className={inputCls}
           />
         </Field>
+        </>
+        ) : (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <Field label="Application / Project" required>
+              <select
+                required
+                value={form.project}
+                onChange={(e) => set('project', e.target.value)}
+                className={inputCls}
+              >
+              <option value="">Select…</option>
+              {(config?.applications || []).map((application) => (
+                <option key={application} value={application}>{application}</option>
+              ))}
+              <option value="__other__">Other…</option>
+              </select>
+            </Field>
+            {form.project === '__other__' && (
+              <Field label="Enter Application / Project" required>
+                <input
+                  required
+                  value={form.otherProject}
+                  onChange={(e) => set('otherProject', e.target.value)}
+                  placeholder="Enter the application or project name"
+                  className={inputCls}
+                />
+              </Field>
+            )}
+            <Field label="Environment" required>
+              <select
+                required
+                value={form.environment}
+                onChange={(e) => set('environment', e.target.value)}
+                className={inputCls}
+              >
+                {ENVIRONMENTS.map((environment) => (
+                  <option key={environment} value={environment}>{environment}</option>
+                ))}
+              </select>
+            </Field>
+          </div>
+        </>
+        )}
 
         {/* Access Level / Duration (Days) row (structured, replaces the
             old free-text "Permission Needed" input, and no more
@@ -694,6 +838,7 @@ function CreateAccessModal({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
 
           {/* Access Level */}
+        {requestKind === 'server' ? (
           <Field
             label="Access Level"
             required
@@ -723,6 +868,20 @@ function CreateAccessModal({
               </p>
             )}
           </Field>
+          ) : (
+            <Field label="Why do you need this application?" required>
+              <select
+                required
+                value={form.applicationPurpose}
+                onChange={(e) => set('applicationPurpose', e.target.value)}
+                className={inputCls}
+              >
+                <option value="">Select…</option>
+                <option value="Testing">Testing</option>
+                <option value="Application access">Application access</option>
+              </select>
+            </Field>
+          )}
 
           {/* Duration (Days) */}
           <Field
@@ -761,14 +920,14 @@ function CreateAccessModal({
             <DatePicker
               value={form.expiryDate}
               min={getCurrentDateLocal()}
-              onChange={(value) => set('expiryDate', value)}
+              onChange={setExpiryDate}
             />
           </Field>
 
         </div>
 
         {/* Custom access level detail - only shown when "Custom" is picked */}
-        {form.accessLevel === 'Custom' && (
+        {requestKind === 'server' && form.accessLevel === 'Custom' && (
           <Field
             label="Describe Custom Access"
             required
@@ -822,9 +981,10 @@ function CreateAccessModal({
         </Field>
 
       </form>
+      )}
 
       <WriteAccessNotice
-        open={open && writeNoticeOpen}
+        open={open && requestKind === 'server' && writeNoticeOpen}
         managers={managers}
         onOk={() => setWriteNoticeOpen(false)}
         onUseReadOnly={() => { set('accessLevel', 'Read Only'); setWriteNoticeOpen(false); }}

@@ -101,6 +101,17 @@ check("admin application table includes its email defaults",
       pgdesk["emailTo"] == ["USR-1"] and pgdesk["emailCc"] == ["USR-2"])
 
 print("== access request ==")
+application_request = logic.handle_create_access(
+    db,
+    {"fields": {"accessType": "Application", "project": "Ops Portal", "environment": "QA",
+                "permission": "Testing", "reason": "Validate the release", "expiryDate": "2030-01-01"},
+     "emailTo": ["USR-1"]},
+    ctx(dev),
+)
+application_record = db.get(models.AccessRequest, application_request["record"]["Record ID"])
+check("application access request does not require a server resource",
+      application_record.user_resource in (None, "") and application_record.permission == "Testing")
+pending()
 try:
     logic.handle_create_access(
         db, {"fields": {**ACCESS, "expiryDate": (logic.now().date() - timedelta(days=1)).isoformat()}},
@@ -109,6 +120,15 @@ try:
     check("past access expiry date is rejected", False)
 except ApiError as e:
     check("past access expiry date is rejected", "past" in str(e))
+    db.rollback(); pending()
+
+try:
+    logic.handle_create_access(
+        db, {"fields": {**ACCESS, "userResource": ""}, "emailTo": ["USR-1"]}, ctx(dev)
+    )
+    check("server access still requires a user or resource", False)
+except ApiError as e:
+    check("server access still requires a user or resource", "User / Resource" in str(e))
     db.rollback(); pending()
 
 r = logic.handle_create_access(db, {"fields": ACCESS, "sendEmail": True,

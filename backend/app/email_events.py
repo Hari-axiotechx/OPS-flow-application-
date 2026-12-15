@@ -500,8 +500,10 @@ def access_created(db: Session, actor: User, acc, send_email: bool, to_ids=None,
             sections=[
                 Section("Request summary", rows=[
                     ("Request ID", acc.id), ("Access type", acc.access_type), ("Project / App", acc.project),
-                    ("Environment", env), ("User / resource", acc.user_resource),
-                    ("Access level", acc.permission), ("Access expires", acc.expiry_date),
+                    ("Environment", env),
+                    ("Application / resource" if acc.access_type == "Application" else "User / resource", acc.user_resource),
+                    ("Application purpose" if acc.access_type == "Application" else "Access level", acc.permission),
+                    ("Access expires", acc.expiry_date),
                     ("Requested by", f"{actor.name} ({actor.role})"), ("Submitted at", fmt_dt(acc.created_at)),
                 ], blocks=[("Reason / business justification", acc.reason)] if acc.reason else []),
             ],
@@ -559,8 +561,10 @@ def access_status_changed(db: Session, actor: User, acc, new_status: str, reason
             ),
             sections=[Section("Request update", rows=[
                 ("Request ID", acc.id), ("Project / App", acc.project), ("Access type", acc.access_type),
-                ("Environment", acc.environment), ("User / resource", acc.user_resource),
-                ("Access level", acc.permission), ("Access expires", acc.expiry_date),
+                ("Environment", acc.environment),
+                ("Application / resource" if acc.access_type == "Application" else "User / resource", acc.user_resource),
+                ("Application purpose" if acc.access_type == "Application" else "Access level", acc.permission),
+                ("Access expires", acc.expiry_date),
                 ("Status", status_label.title()), ("Updated by", f"{actor.name} ({actor.role})"),
                 ("Updated at", fmt_dt(acc.updated_at)),
             ], blocks=[("Reason", reason)] if reason else [])],
@@ -658,8 +662,10 @@ def access_manager_decision(db: Session, manager: User, acc, decision: str, reas
             sections=[
                 Section("Request summary", rows=[
                     ("Request ID", acc.id), ("Access type", acc.access_type), ("Project / App", acc.project),
-                    ("Environment", env), ("User / resource", acc.user_resource),
-                    ("Access level", acc.permission), ("Access expires", acc.expiry_date),
+                    ("Environment", env),
+                    ("Application / resource" if acc.access_type == "Application" else "User / resource", acc.user_resource),
+                    ("Application purpose" if acc.access_type == "Application" else "Access level", acc.permission),
+                    ("Access expires", acc.expiry_date),
                     ("Requested by", f"{requester.name} ({requester.role})" if requester else "—"),
                     ("Submitted at", fmt_dt(acc.created_at)),
                     ("Manager decision", "Approved" if approved else "Rejected"),
