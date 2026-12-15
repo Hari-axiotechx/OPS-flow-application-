@@ -9,7 +9,7 @@ from .config import settings
 # Every Postgres session runs in Indian time, so timestamps are never read back as UTC.
 # (Only for Postgres - the SQLite test database does not understand this option.)
 _connect_args = (
-    {"options": "-c timezone=Asia/Kolkata"}
+    {"options": "-c timezone=Asia/Kolkata -c search_path=opsflow"}
     if settings.DATABASE_URL.startswith("postgresql") else {}
 )
 engine = create_engine(settings.DATABASE_URL, poolclass=NullPool, pool_pre_ping=True,
