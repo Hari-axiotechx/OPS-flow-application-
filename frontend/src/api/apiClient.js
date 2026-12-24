@@ -10,12 +10,14 @@ export function setToken(token) {
 }
 
 /**
- * GET requests: plain query string, cheap and cacheable by the browser.
+ * Keep session tokens in the Authorization header, never in URLs or browser history.
  */
 async function apiGet(action, params = {}) {
   if (!API_URL) throw new Error('VITE_API_URL is not set. Copy .env.example to .env and paste your Apps Script URL.');
-  const qs = new URLSearchParams({ action, token: getToken(), ...params });
-  const res = await fetch(`${API_URL}?${qs.toString()}`, { method: 'GET' });
+  const qs = new URLSearchParams({ action, ...params });
+  const token = getToken();
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const res = await fetch(`${API_URL}?${qs.toString()}`, { method: 'GET', headers, cache: 'no-store' });
   return parseResponse(res);
 }
 

@@ -16,16 +16,15 @@ Design rules
   * E-mails are QUEUED on the DB session while a request is being handled and
     only sent AFTER the transaction commits (see dispatch_pending, called by
     main.py). A rolled-back request never sends an e-mail.
-  * Sending happens on a small background thread pool, so a slow mail server
-    never slows down or fails an API request.
+  * Ordinary mail uses a small background thread pool. Critical request and
+    approval mail can be sent inline so short-lived Lambda workers do not drop it.
   * A failed send is RETRIED (MAIL_RETRIES times, with back-off).
   * If the server rejects the message because of ONE bad recipient (typical with
     AWS SES in sandbox mode: "Email address is not verified"), the message is
     re-sent to every recipient separately, so one unverified address can never
     stop the others from getting their e-mail.
-  * A failure is never silent: it is logged with the real server reply AND the
-    person who raised the request gets an in-app notification saying the e-mail
-    was not delivered and why.
+  * A failure is logged with the real server reply; the person who raised the
+    request gets a generic in-app delivery notice without transport diagnostics.
   * MAIL_ENABLED=false  ->  dry-run: nothing is sent, the e-mail is printed to the
     log and the requester is told in-app that mail is switched off.
 
@@ -125,8 +124,7 @@ def _deliver(m: OutgoingEmail) -> None:
                 m.subject, ", ".join(e for _, e in m.to), ", ".join(e for _, e in m.cc) or "-",
             )
             _tell_actor(m, "E-mail not sent",
-                        f"E-mail is switched off on the server (MAIL_ENABLED=false), so no e-mail went out for {m.record_id or 'your request'}. "
-                        "Ask your administrator to set MAIL_ENABLED=true.")
+                        f"{m.record_id or 'Your request'} was saved, but its e-mail could not be sent. Please contact your administrator if an e-mail is needed.")
             return
 
         attempts = max(1, int(settings.MAIL_RETRIES))
@@ -140,7 +138,7 @@ def _deliver(m: OutgoingEmail) -> None:
                     names = ", ".join(f"{a} ({why})" for a, why in failed.items())
                     log.warning("E-mail partly delivered: %s. Not delivered to: %s", m.subject, names)
                     _tell_actor(m, "E-mail not delivered to some people",
-                                f"{m.record_id or 'Your request'}: the e-mail could not be delivered to {names}.")
+                                f"{m.record_id or 'Your request'}: the e-mail could not be delivered to some recipients. Please contact your administrator for help.")
                 log.info("E-mail sent (attempt %d): %s -> %s", attempt, m.subject, ", ".join(e for _, e in m.to))
                 return
             except MailError as e:
@@ -156,7 +154,7 @@ def _deliver(m: OutgoingEmail) -> None:
 
         log.error("E-mail FAILED after %d attempt(s): %s | %s", attempts, m.subject, last)
         _tell_actor(m, "E-mail could not be sent",
-                    f"{m.record_id or 'Your request'} was saved, but its e-mail could not be sent: {_short(last)}")
+                    f"{m.record_id or 'Your request'} was saved, but its e-mail could not be delivered. Please contact your administrator if an e-mail is needed.")
     except Exception:  # never let a mail problem surface to the user
         log.exception("E-mail FAILED: %s", m.subject)
 

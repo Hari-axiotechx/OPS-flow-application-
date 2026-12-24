@@ -38,6 +38,7 @@ eng   = user("USR-2", "Eswar DevOps", "eswar@axiotechx.com", "DevOps")
 dev   = user("USR-3", "Keshava Dev", "keshava@axiotechx.com", "Developer")
 qa    = user("USR-4", "Quincy QA", "qa@axiotechx.com", "QA")
 quiet = user("USR-5", "Quiet Dev", "quiet@axiotechx.com", "Developer", prefs={"emailNotifications": False})
+mgr   = user("USR-7", "Mona Manager", "mona@axiotechx.com", "Manager")
 db.commit()
 def ctx(u): return Ctx(email=u.email, user=u)
 
@@ -56,7 +57,8 @@ ACCESS = {"accessType": "RDS", "project": "PG-Desk", "environment": "PROD", "use
 AWS = {"project": "PG-Desk", "service": "RDS", "errorMessage": "Timeout", "impact": "Login down"}
 DEP = {"project": "PG-Desk", "component": "Frontend", "environment": "PROD", "dateTime": "2030-01-01T10:00",
        "githubUrl": "https://github.com/axiotechx/x", "githubBranch": "main",
-       "pullRequestUrl": "https://github.com/axiotechx/x/pull/42"}
+       "pullRequestUrl": "https://github.com/axiotechx/x/pull/42",
+       "applicationChangeDetails": "Deploy the reviewed application changes."}
 
 print("== sender ==")
 check("default sender is no-reply@axiotechx.com", settings.MAIL_FROM_ADDRESS == "no-reply@axiotechx.com", settings.MAIL_FROM_ADDRESS)
@@ -66,7 +68,7 @@ check("datetime-local values are interpreted as India Standard Time",
 
 print("== recipient list for the search box ==")
 opts = email_events.list_recipient_options(db)
-check("all 5 active users listed", len(opts) == 5)
+check("all 6 active users listed", len(opts) == 6)
 check("legacy opt-out does not disable email", [o for o in opts if o["id"] == "USR-5"][0]["emailOn"] is True)
 
 print("== application email defaults ==")
@@ -136,7 +138,8 @@ r = logic.handle_create_access(db, {"fields": ACCESS, "sendEmail": True,
 m = pending()
 check("one mail queued", len(m) == 1)
 check("To = only the selected person", addrs(m[0].to) == ["hari@axiotechx.com"], m[0].to)
-check("Cc = the selected people plus the requester", addrs(m[0].cc) == ["eswar@axiotechx.com", "qa@axiotechx.com", "keshava@axiotechx.com"], m[0].cc)
+check("Cc = the selected people plus the requester",
+      addrs(m[0].cc) == ["eswar@axiotechx.com", "keshava@axiotechx.com", "qa@axiotechx.com"], m[0].cc)
 check("requester is auto-copied on the access request", "keshava@axiotechx.com" in addrs(m[0].cc))
 check("reply-to is the requester", m[0].reply_to and m[0].reply_to[1] == "keshava@axiotechx.com")
 
@@ -185,7 +188,11 @@ deployment_result = logic.handle_create_deployment(
     db, {"fields": DEP, "sendEmail": True, "emailTo": ["USR-2", "USR-1"], "emailCc": ["USR-4"]}, ctx(dev)
 )
 m = pending()
-check("deployment mail To/Cc as picked plus requester copy", len(m) == 1 and addrs(m[0].to) == ["eswar@axiotechx.com", "hari@axiotechx.com"] and addrs(m[0].cc) == ["keshava@axiotechx.com", "qa@axiotechx.com"], m and (m[0].to, m[0].cc))
+check("deployment application change details are saved",
+      deployment_result["record"]["ApplicationChangeDetails"] == DEP["applicationChangeDetails"])
+check("deployment mail includes selected To, Manager approval recipient, and requester copy",
+      len(m) == 1 and addrs(m[0].to) == ["eswar@axiotechx.com", "hari@axiotechx.com", "mona@axiotechx.com"]
+      and addrs(m[0].cc) == ["keshava@axiotechx.com", "qa@axiotechx.com"], m and (m[0].to, m[0].cc))
 check("deployment email contains the pull request but no acknowledge action",
       "https://github.com/axiotechx/x/pull/42" in m[0].html and "I acknowledge" not in m[0].html)
 created_dep = db.get(models.Deployment, deployment_result["record"]["Record ID"])
@@ -196,6 +203,46 @@ check("pull request URL is stored in its dedicated deployment database column",
 check("original deployment To/Cc ids persist in existing attachment metadata",
       saved_recipients["emailToIds"] == ["USR-2", "USR-1"]
       and saved_recipients["emailCcIds"] == ["USR-4"])
+
+try:
+    logic.handle_create_deployment(
+        db, {"fields": {**DEP, "applicationChangeDetails": ""}, "emailTo": ["USR-1"]}, ctx(dev)
+    )
+    check("application change details are mandatory", False)
+except ApiError as e:
+    check("application change details are mandatory", "required" in str(e).lower())
+    db.rollback(); pending()
+try:
+    logic.handle_create_deployment(
+        db, {"fields": {**DEP, "applicationChangeDetails": "x" * 301}, "emailTo": ["USR-1"]}, ctx(dev)
+    )
+    check("application change details are limited to 300 characters", False)
+except ApiError as e:
+    check("application change details are limited to 300 characters", "300 characters" in str(e))
+    db.rollback(); pending()
+char_limit_result = logic.handle_create_deployment(
+    db, {"fields": {**DEP, "applicationChangeDetails": "x" * 300}, "emailTo": ["USR-1"]}, ctx(dev)
+)
+check("application change details allow exactly 300 characters",
+      len(char_limit_result["record"]["ApplicationChangeDetails"]) == 300)
+pending()
+
+app_change_file = {
+    "name": "application-changes.pdf",
+    "data": "data:application/pdf;base64,JVBERi0xLjQ=",
+}
+app_file_result = logic.handle_create_deployment(
+    db,
+    {"fields": {**DEP, "project": "Application file test", "dateTime": "2031-01-01T10:00",
+                "applicationChangeDetails": "", "attachments": {"appChangeFile": app_change_file}},
+     "emailTo": ["USR-1"]},
+    ctx(dev),
+)
+app_file_record = db.get(models.Deployment, app_file_result["record"]["Record ID"])
+check("application change file is saved and returned with the deployment",
+      json.loads(app_file_record.attachments)["appChangeFile"] == app_change_file
+      and json.loads(app_file_result["record"]["Attachments"])["appChangeFile"] == app_change_file)
+pending()
 
 long_db_files = [
     {"name": f"{'QA Automation Environment Documentation ' * 2}{index}.docx",
@@ -223,6 +270,10 @@ ack_request = logic.handle_create_deployment(
 )
 pending()
 ack_dep = db.get(models.Deployment, ack_request["record"]["Record ID"])
+logic.handle_manager_decide_deployment(
+    db, {"deploymentId": ack_dep.id, "decision": "APPROVE"}, ctx(mgr)
+)
+pending()
 ack_dep.assigned_devops_id = eng.id
 logic.handle_update_deployment_status(db, {"id": ack_dep.id, "newStatus": "APPROVED"}, ctx(eng))
 ack_mail = pending()
@@ -277,6 +328,10 @@ rejected_request = logic.handle_create_deployment(
 )
 pending()
 rejected_dep = db.get(models.Deployment, rejected_request["record"]["Record ID"])
+logic.handle_manager_decide_deployment(
+    db, {"deploymentId": rejected_dep.id, "decision": "APPROVE"}, ctx(mgr)
+)
+pending()
 try:
     logic.handle_update_deployment_status(
         db, {"id": rejected_dep.id, "newStatus": "APPROVED"}, ctx(admin)
@@ -308,6 +363,10 @@ created = logic.handle_create_deployment(
 )
 pending()
 resubmit_dep = db.get(models.Deployment, created["record"]["Record ID"])
+logic.handle_manager_decide_deployment(
+    db, {"deploymentId": resubmit_dep.id, "decision": "APPROVE"}, ctx(mgr)
+)
+pending()
 resubmit_dep.status = "REJECTED"
 resubmit_dep.rejection_reason = "Please correct the rollout details."
 resubmit_dep.failure_reason = "stale failure"
@@ -329,7 +388,7 @@ resubmitted = logic.handle_resubmit_deployment(
     db, {"id": resubmit_dep.id, "fields": resubmit_fields, "emailTo": ["USR-1"]}, ctx(dev)
 )
 mail = pending()
-check("requester can resubmit their rejected deployment", resubmitted["record"]["Status"] == "REQUESTED")
+check("requester can resubmit and re-enter Manager approval", resubmitted["record"]["Status"] == "PENDING_MANAGER")
 check("resubmission updates the edited fields", resubmit_dep.github_branch == "release")
 check("resubmission updates the dedicated pull request URL column",
       resubmit_dep.pull_request_url == resubmit_fields["pullRequestUrl"])

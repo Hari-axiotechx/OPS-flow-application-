@@ -37,6 +37,7 @@ def user_public(u) -> dict | None:
         "mobile": u.mobile,
         "role": u.role,
         "requestedRole": u.requested_role,
+        "level": u.level,
         "power": bool(u.power),
         "active": bool(u.active),
         "status": u.status,
@@ -55,6 +56,7 @@ def user_admin_row(u) -> dict:
         "mobile": u.mobile,
         "role": u.role,
         "requestedRole": u.requested_role,
+        "level": u.level,
         "power": bool(u.power),
         "active": bool(u.active),
         "status": u.status,
@@ -71,6 +73,14 @@ def _audit_columns(r) -> dict:
     }
 
 
+def _json_value(raw, fallback):
+    try:
+        value = json.loads(raw or "")
+        return value if isinstance(value, type(fallback)) else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
 def deployment_record(d, with_file: bool = True) -> dict:
     attachments = (getattr(d, "attachments", "") or "") if with_file else ""
     try:
@@ -83,6 +93,8 @@ def deployment_record(d, with_file: bool = True) -> dict:
         "Record ID": d.id,
         "Project": d.project,
         "Component": d.component,
+        "Platforms": _json_value(getattr(d, "platforms", None), []),
+        "PlatformTestingApplicable": bool(_json_value(getattr(d, "platforms", None), [])),
         "Environment": d.environment,
         "DateTime": _iso(d.date_time),
         "GitHubURL": d.github_url or "",
@@ -112,6 +124,13 @@ def deployment_record(d, with_file: bool = True) -> dict:
         "RollbackReason": d.rollback_reason or "",
         "ResolvedBy": d.resolved_by or "",
         "ResolvedAt": _iso(d.resolved_at),
+        "ManagerRequired": bool(getattr(d, "manager_required", False)),
+        "ManagerStatus": getattr(d, "manager_status", None),
+        "ManagerID": getattr(d, "manager_id", None) or "",
+        "ManagerAt": _iso(getattr(d, "manager_at", None)),
+        "ManagerNote": getattr(d, "manager_note", None) or "",
+        "QATestResults": _json_value(getattr(d, "qa_test_results", None), {}),
+        "QACycle": max(1, int(getattr(d, "qa_cycle", 1) or 1)),
         **_audit_columns(d),
     }
 
@@ -189,6 +208,7 @@ _SPOKEN_KIND = {
     "aws": "AWS issue update",
     "user": "User update",
     "application": "Application update",
+    "software": "Software catalog update",
     "email": "Email alert",
 }
 
@@ -196,8 +216,19 @@ _SPOKEN_KIND = {
 def notification_speech(n) -> str:
     """Sentence the browser reads aloud when this notification arrives."""
     lead = _SPOKEN_KIND.get(n.kind or "info", "New notification")
-    parts = [lead + ".", (n.title or "").strip().rstrip("."), (n.message or "").strip()]
+    parts = [lead + ".", (n.title or "").strip().rstrip("."), _notification_message(n)]
     return " ".join(p if p.endswith((".", "!", "?")) else p + "." for p in parts if p)
+
+
+def _notification_message(n) -> str:
+    message = n.message or ""
+    if (n.kind or "") == "email":
+        message = (
+            f"{n.record_id or 'Your request'} was saved, but its e-mail could not be delivered. "
+            "Please contact your administrator if you need help."
+        )
+        n.message = message
+    return message
 
 
 def notification_record(n) -> dict:
@@ -205,7 +236,7 @@ def notification_record(n) -> dict:
         "id": n.id,
         "kind": n.kind or "info",
         "title": n.title,
-        "message": n.message or "",
+        "message": _notification_message(n),
         "link": n.link or "",
         "recordId": n.record_id or "",
         "actor": n.actor or "",

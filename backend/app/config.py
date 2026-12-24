@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     # Leave blank to allow any domain.
     ALLOWED_EMAIL_DOMAIN: str = "axiotechx.com"
 
+    # Optional private catalog files; links and text work without AWS.
+    CATALOG_S3_BUCKET: str = "lower-env-bucket"
+    CATALOG_S3_REGION: str = "ap-south-1"
+    CATALOG_S3_PREFIX: str = "software-catalog"
+
     # ------------------------------------------------------------------
     # Outbound e-mail (AWS SES SMTP / Microsoft 365 / Outlook) — see app/mailer.py
     # ------------------------------------------------------------------
@@ -89,6 +94,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _normalize_settings(self):
         self.MAIL_ENABLED = True
+        if not self.CATALOG_S3_BUCKET.strip():
+            self.CATALOG_S3_BUCKET = "lower-env-bucket"
         for graph_name, azure_name in (("GRAPH_TENANT_ID", "AZURE_TENANT_ID"),
                                        ("GRAPH_CLIENT_ID", "AZURE_CLIENT_ID"),
                                        ("GRAPH_CLIENT_SECRET", "AZURE_CLIENT_SECRET")):

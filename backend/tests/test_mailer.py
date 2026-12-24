@@ -1,12 +1,14 @@
 # Run from the backend folder:  python tests/test_mailer.py
 # Simulates AWS SES (sandbox) behaviour: ONE unverified recipient makes the server reject the whole message.
 import os, sys, smtplib
+from types import SimpleNamespace
 os.environ["DATABASE_URL"] = "sqlite://"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from app import mailer
 from app.config import settings
 from app.mailer import OutgoingEmail, MailError
+from app.serializers import notification_record
 
 settings.MAIL_ENABLED = True
 settings.MAIL_PROVIDER = "smtp"
@@ -44,6 +46,17 @@ def mail(to, cc=()):
                          cc=[("", a) for a in cc], record_id="DEP-1", actor_id="USR-3")
 
 print("== SES sandbox ==")
+legacy_mail_notice = SimpleNamespace(
+    id="NTF-1", kind="email", title="E-mail could not be sent",
+    message="MAIL_PROVIDER is invalid; GRAPH_CLIENT_SECRET is empty.",
+    record_id="DEP-1", link="/deployments/DEP-1", actor="System", read=False,
+    created_at=None,
+)
+serialized_mail_notice = notification_record(legacy_mail_notice)
+check("legacy email notifications do not expose configuration details",
+      "GRAPH_CLIENT_SECRET" not in serialized_mail_notice["message"]
+      and "GRAPH_CLIENT_SECRET" not in serialized_mail_notice["speech"])
+
 FakeSES.delivered = []
 r = mailer.send_now(mail(["hari@axiotechx.com"], ["eswar@axiotechx.com"]))
 check("all verified -> delivered in one go", r["failed"] == {} and len(FakeSES.delivered) == 1)
@@ -75,22 +88,28 @@ check("transient network error is retried until it works", calls["n"] == 3 and n
 calls["n"] = -99
 mailer._deliver(mail(["hari@axiotechx.com"]))
 check("gives up after MAIL_RETRIES attempts", calls["n"] == -99 + settings.MAIL_RETRIES, calls)
-check("requester is told in-app when the mail finally fails", len(told) == 1 and "could not be sent" in told[0][0], told)
+check("requester gets a user-friendly failure notice without transport details",
+      len(told) == 1 and "could not be sent" in told[0][0]
+      and "administrator" in told[0][1] and "connection reset" not in told[0][1], told)
 
 told.clear(); calls["n"] = 0
 def permanent(m): calls["n"] += 1; raise MailError("auth refused", permanent=True)
 mailer.send_now = permanent
 mailer._deliver(mail(["hari@axiotechx.com"]))
-check("permanent error (bad password) is NOT retried", calls["n"] == 1 and len(told) == 1, calls)
+check("permanent error is NOT retried or exposed in the notification",
+      calls["n"] == 1 and len(told) == 1 and "auth refused" not in told[0][1], (calls, told))
 
 told.clear()
 mailer.send_now = lambda m: {"sent": ["hari@axiotechx.com"], "failed": {"x@y.com": "550 not verified"}}
 mailer._deliver(mail(["hari@axiotechx.com", "x@y.com"]))
-check("partial delivery is reported to the requester", len(told) == 1 and "x@y.com" in told[0][1], told)
+check("partial delivery is reported without recipient or server details",
+      len(told) == 1 and "some recipients" in told[0][1]
+      and "x@y.com" not in told[0][1] and "550" not in told[0][1], told)
 
 told.clear(); settings.MAIL_ENABLED = False
 mailer._deliver(mail(["hari@axiotechx.com"]))
-check("MAIL_ENABLED=false -> requester is told nothing was sent", len(told) == 1 and "MAIL_ENABLED" in told[0][1], told)
+check("MAIL_ENABLED=false -> requester gets a user-friendly notice without config details",
+      len(told) == 1 and "administrator" in told[0][1] and "MAIL_ENABLED" not in told[0][1], told)
 
 print("== Microsoft Graph ==")
 import io, json, urllib.error

@@ -94,9 +94,6 @@ export default function AppLayout() {
           flex-col
           min-w-0
         "
-        style={{
-          backgroundColor: currentTheme.background,
-        }}
       >
         {/* Header */}
         <Header
@@ -110,10 +107,11 @@ export default function AppLayout() {
 
         {/* Page content */}
         <main
-          className={`dashboard-content dashboard-theme-${theme} flex-1 p-4 lg:p-8 max-w-[1400px] w-full mx-auto`}
-          style={{ backgroundColor: currentTheme.background }}
+          className="dashboard-content flex-1 w-full p-4 lg:p-8"
         >
-          <Outlet />
+          <div className="mx-auto w-full max-w-[1400px]">
+            <Outlet />
+          </div>
         </main>
       </div>
     </div>

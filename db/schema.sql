@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS deployments (
     id                         VARCHAR(20)  PRIMARY KEY,
     project                    VARCHAR(30),                -- application name
     component                  VARCHAR(50),
+    platforms                  TEXT,                       -- JSON list: WEB, ANDROID, IOS
     environment                VARCHAR(10),                -- DEV | QA | UAT | PROD
     date_time                  TIMESTAMPTZ,
     github_url                 VARCHAR(300),
@@ -83,6 +84,7 @@ CREATE TABLE IF NOT EXISTS deployments (
     additional_info            TEXT,
     application_change_details TEXT,
     attachments                TEXT,                       -- JSON
+    email_recipients           TEXT,                       -- JSON {"to": [...], "cc": [...]}
     requester_id               VARCHAR(20),
     assigned_devops_id         VARCHAR(20),
     status                     VARCHAR(30) DEFAULT 'REQUESTED',
@@ -91,6 +93,12 @@ CREATE TABLE IF NOT EXISTS deployments (
     rollback_reason            TEXT,
     resolved_by                VARCHAR(50),                -- e-mail
     resolved_at                TIMESTAMPTZ,
+    manager_required           BOOLEAN NOT NULL DEFAULT FALSE,
+    manager_status             VARCHAR(20),                -- PENDING | APPROVED | REJECTED
+    manager_id                 VARCHAR(20),
+    manager_at                 TIMESTAMPTZ,
+    manager_note               TEXT,
+    qa_test_results            TEXT,                       -- JSON map of QA test attempts
     created_by                 VARCHAR(50),
     created_at                 TIMESTAMPTZ DEFAULT now(),
     updated_by                 VARCHAR(50),
@@ -261,3 +269,16 @@ ALTER TABLE access_requests ADD COLUMN IF NOT EXISTS manager_at       TIMESTAMPT
 ALTER TABLE access_requests ADD COLUMN IF NOT EXISTS manager_note     TEXT;
 ALTER TABLE access_requests ADD COLUMN IF NOT EXISTS email_recipients TEXT;          -- JSON {"to":[ids],"cc":[ids]}
 CREATE INDEX IF NOT EXISTS ix_access_requests_manager_status ON access_requests (manager_status);
+
+-- 2026-12-22: Manager approval before a deployment reaches DevOps.
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS email_recipients TEXT;
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS manager_required BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS manager_status VARCHAR(20);
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS manager_id VARCHAR(20);
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS manager_at TIMESTAMPTZ;
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS manager_note TEXT;
+CREATE INDEX IF NOT EXISTS ix_deployments_manager_status ON opsflow.deployments (manager_status);
+-- 2026-12-22: Platform selection and QA test history for deployments.
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS platforms TEXT;
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS qa_test_results TEXT;
+ALTER TABLE opsflow.deployments ADD COLUMN IF NOT EXISTS qa_cycle INTEGER NOT NULL DEFAULT 1;

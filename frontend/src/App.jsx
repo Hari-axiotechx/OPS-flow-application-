@@ -44,6 +44,7 @@ import UserProfileView from "./pages/UserProfileView";
 import Applications from "./pages/Applications";
 import Profile from "./pages/Profile";
 import ManagerApprovals from "./pages/ManagerApprovals";
+import SoftwareCatalog from "./pages/SoftwareCatalog";
 
 
 /* =========================================================
@@ -231,6 +232,7 @@ function AppRoutes() {
             PROFILE
             ================================================= */}
 
+        <Route path="software-catalog" element={<SoftwareCatalog />} />
         <Route
           path="profile"
           element={<Profile />}

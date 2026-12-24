@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { isRequesterRole, canUseAwsIssues } from '../../constants/roles';
 import { accessService } from '../../api/accessService';
+import { deploymentService } from '../../api/deploymentService';
 import { useNotifications } from '../../context/NotificationContext';
 import Modal from '../ui/Modal';
 import Button from '../ui/Button';
@@ -57,6 +58,16 @@ const NAV = [
     ),
   },
 
+  {
+    to: '/software-catalog',
+    label: 'Software Catalog',
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-5 h-5">
+        <path d="M3 7l9-4 9 4v10l-9 4-9-4V7z" />
+        <path d="M3 7l9 4 9-4M12 11v10M8 5l9 4" />
+      </svg>
+    ),
+  },
   {
     to: '/deployments',
     label: 'Deployments',
@@ -140,17 +151,24 @@ export default function Sidebar({ open, onClose }) {
   const { isAdmin, isManager, user, logout } = useAuth();
   const navigate = useNavigate();
 
-  // Manager: how many Read / Write requests are waiting for a decision (badge on the menu item).
+  // Manager: count of requests awaiting a decision (badge on the menu item).
   const { unreadCount } = useNotifications();
   const [pendingApprovals, setPendingApprovals] = useState(0);
   useEffect(() => {
     if (!isManager) return;
     let live = true;
-    accessService.managerApprovals('PENDING')
-      .then((rows) => live && setPendingApprovals((rows || []).length))
-      .catch(() => {});
-    const refresh = () => accessService.managerApprovals('PENDING')
-      .then((rows) => live && setPendingApprovals((rows || []).length)).catch(() => {});
+    const refresh = () => Promise.all([
+      accessService.managerApprovals('PENDING'),
+      deploymentService.listManagerApprovals(),
+    ]).then(([accessRows, deploymentRows]) => {
+      if (live) {
+        setPendingApprovals(
+          (accessRows || []).filter((row) => row.ManagerStatus === 'PENDING').length
+          + (deploymentRows || []).filter((row) => row.ManagerStatus === 'PENDING').length
+        );
+      }
+    }).catch(() => {});
+    refresh();
     window.addEventListener('opsflow:data-changed', refresh);
     return () => { live = false; window.removeEventListener('opsflow:data-changed', refresh); };
   }, [isManager, unreadCount]);
@@ -369,7 +387,7 @@ export default function Sidebar({ open, onClose }) {
                     <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75 11.25 15 15 9.75M21 12c0 1.268-.63 2.39-1.593 3.068a3.745 3.745 0 0 1-1.043 3.296 3.745 3.745 0 0 1-3.296 1.043A3.745 3.745 0 0 1 12 21c-1.268 0-2.39-.63-3.068-1.593a3.746 3.746 0 0 1-3.296-1.043 3.745 3.745 0 0 1-1.043-3.296A3.745 3.745 0 0 1 3 12c0-1.268.63-2.39 1.593-3.068a3.745 3.745 0 0 1 1.043-3.297 3.746 3.746 0 0 1 3.296-1.042A3.745 3.745 0 0 1 12 3c1.268 0 2.39.63 3.068 1.593a3.746 3.746 0 0 1 3.296 1.042 3.746 3.746 0 0 1 1.043 3.297A3.745 3.745 0 0 1 21 12Z" />
                   </svg>
                 </span>
-                <span className="truncate flex-1">Read / Write Approvals</span>
+                <span className="truncate flex-1">Manager Approvals</span>
                 {pendingApprovals > 0 && (
                   <span className="ml-auto min-w-[20px] h-5 px-1.5 rounded-full bg-amber-400 text-[#0B1F3A] text-[11px] font-bold flex items-center justify-center">
                     {pendingApprovals}

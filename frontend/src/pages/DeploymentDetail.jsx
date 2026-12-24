@@ -173,6 +173,10 @@ export default function DeploymentDetail() {
   const { people: mailPeople, loading: mailLoading } = useEmailRecipients(outcomeOpen);
   const [devOpsUsers, setDevOpsUsers] = useState([]);
   const [assigning, setAssigning] = useState(false);
+  const [managerDeciding, setManagerDeciding] = useState(false);
+  const [qaSaving, setQaSaving] = useState('');
+  const [qaReasons, setQaReasons] = useState({});
+  const [qaFailurePrompt, setQaFailurePrompt] = useState({});
 
   const [reassignTarget, setReassignTarget] = useState('');
 
@@ -234,6 +238,55 @@ export default function DeploymentDetail() {
     }
   }
 
+  async function doManagerDecision(decision, note = '') {
+    setManagerDeciding(true);
+    try {
+      const res = await deploymentService.managerDecide(id, decision, note);
+      toast.success(`Manager ${decision === 'APPROVE' ? 'approval' : 'rejection'} recorded.${emailResultText(res)}`);
+      setDialog(null);
+      await load();
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      setManagerDeciding(false);
+    }
+  }
+
+  async function doQaAction(action, successMessage) {
+    setQaSaving(action);
+    try {
+      if (action === 'start') await deploymentService.startTesting(id);
+      else if (action === 'complete') await deploymentService.completeTesting(id);
+      else if (action === 'redeployment') await deploymentService.requestRedeployment(id);
+      toast.success(successMessage);
+      await load();
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      setQaSaving('');
+    }
+  }
+
+  async function recordQaTest(test, result) {
+    const reason = qaReasons[test.key] || '';
+    if (result === 'FAILED' && !reason.trim()) {
+      toast.error('Enter a reason when a test is not working.');
+      return;
+    }
+    setQaSaving(test.key);
+    try {
+      await deploymentService.recordTest(id, test.key, result, reason);
+      toast.success(`${test.label}: ${result === 'PASSED' ? 'passed' : 'marked not working'}.`);
+      setQaReasons((current) => ({ ...current, [test.key]: '' }));
+      setQaFailurePrompt((current) => ({ ...current, [test.key]: false }));
+      await load();
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      setQaSaving('');
+    }
+  }
+
   if (loading) {
     return (
       <div className="grid gap-4 max-w-3xl">
@@ -248,7 +301,26 @@ export default function DeploymentDetail() {
   }
 
   const r = data.record;
+  const platforms = Array.isArray(r.Platforms) ? r.Platforms : [];
+  const platformLabels = { WEB: 'Web', ANDROID: 'Android', IOS: 'iOS' };
+  const qaCycle = Math.max(1, Number(r.QACycle) || 1);
+  const requiredQATests = Array.isArray(r.RequiredQATests) ? r.RequiredQATests : [];
+  const qaResults = r.QATestResults && typeof r.QATestResults === 'object' ? r.QATestResults : {};
+  const currentCycleAttempts = (test) => (
+    Array.isArray(qaResults[test.key])
+      ? qaResults[test.key].filter((attempt) => (Number(attempt.cycle) || 1) === qaCycle)
+      : []
+  );
+  const allQATestsPassed = requiredQATests.length > 0 && requiredQATests.every((test) => {
+    const attempts = currentCycleAttempts(test);
+    return Array.isArray(attempts) && attempts.length > 0 && attempts[attempts.length - 1].result === 'PASSED';
+  });
+  const hasFailedCurrentCycle = requiredQATests.some((test) => {
+    const attempts = currentCycleAttempts(test);
+    return attempts.length > 0 && attempts[attempts.length - 1].result === 'FAILED';
+  });
   const isDevOps = user?.role === 'DevOps';
+  const isManager = user?.role === 'Manager';
   const canManageDeployment = isDevOps && !!r.AssignedDevOpsID
     && (isAdmin || r.AssignedDevOpsID === user.id);
   const canResubmit = isRequesterRole(user?.role)
@@ -320,6 +392,26 @@ export default function DeploymentDetail() {
 
   const actions = [];
 
+  if (isManager && r.ManagerStatus === 'PENDING' && r.RequesterID !== user.id) {
+    actions.push({
+      label: 'Approve as Manager',
+      variant: 'primary',
+      onClick: () => doManagerDecision('APPROVE'),
+    });
+    actions.push({
+      label: 'Reject as Manager',
+      variant: 'danger',
+      onClick: () => setDialog({
+        managerDecision: 'REJECT',
+        title: 'Reject deployment request',
+        requireReason: true,
+        maxReasonLength: 500,
+        danger: true,
+        confirmLabel: 'Reject',
+      }),
+    });
+  }
+
   if (canManageDeployment) {
     if (r.Status === 'REQUESTED') {
       actions.push({
@@ -351,18 +443,26 @@ export default function DeploymentDetail() {
     }
 
     if (r.Status === 'IN_PROGRESS') {
-      actions.push({
-        label: 'Mark Success',
-        variant: 'primary',
-        onClick: () =>
-          setDialog({
-            newStatus: 'COMPLETED_SUCCESS',
-            title: 'Mark deployment as success',
-            description: 'Was this deployment completed successfully? Do you want to mark it as Success?',
-            confirmLabel: 'Yes',
-            cancelLabel: 'No',
-          }),
-      });
+      if (platforms.length) {
+        actions.push({
+          label: 'Deploy Completed',
+          variant: 'primary',
+          onClick: () => doAction('DEPLOYED'),
+        });
+      } else {
+        actions.push({
+          label: 'Mark Success',
+          variant: 'primary',
+          onClick: () =>
+            setDialog({
+              newStatus: 'COMPLETED_SUCCESS',
+              title: 'Mark deployment as success',
+              description: 'Was this deployment completed successfully? Do you want to mark it as Success?',
+              confirmLabel: 'Yes',
+              cancelLabel: 'No',
+            }),
+        });
+      }
       actions.push({
         label: 'Mark Failed',
         variant: 'danger',
@@ -388,6 +488,23 @@ export default function DeploymentDetail() {
       });
     }
 
+    if (r.Status === 'REDEPLOYMENT_NEEDED') {
+      actions.push({
+        label: 'Start Redeployment',
+        variant: 'primary',
+        onClick: () => doAction('IN_PROGRESS'),
+      });
+    }
+
+  }
+
+  if (r.CanTest && r.Status === 'DEPLOYED') {
+    actions.push({
+      label: 'Start Testing',
+      variant: 'primary',
+      loading: qaSaving === 'start',
+      onClick: () => doQaAction('start', 'QA testing started.'),
+    });
   }
 
   actions.push({ label: 'Download Details', variant: 'ghost', onClick: downloadDetails });
@@ -429,6 +546,8 @@ export default function DeploymentDetail() {
               key={a.label}
               variant={a.variant}
               size="sm"
+              disabled={managerDeciding || !!a.loading}
+              loading={a.loading || (managerDeciding && a.label === 'Approve as Manager')}
               onClick={a.onClick}
             >
               {a.label}
@@ -439,6 +558,10 @@ export default function DeploymentDetail() {
 
       <DeploymentFlow
         status={r.Status}
+        managerRequired={r.ManagerRequired}
+        managerStatus={r.ManagerStatus}
+        platforms={platforms}
+        qaCycle={qaCycle}
         rejectionReason={r.RejectionReason}
         audit={data.audit}
         createdAt={r.CreatedAt}
@@ -446,6 +569,182 @@ export default function DeploymentDetail() {
       />
 
       <div className="space-y-5">
+        <Card className="p-5">
+          <h3 className="text-sm font-semibold text-ink-900 mb-2">Dependent Platform Testing</h3>
+          <p className={`text-sm font-medium ${platforms.length ? 'text-brand-700' : 'text-ink-500'}`}>
+            {platforms.length ? 'Applicable for testing' : 'Not applicable for testing'}
+          </p>
+          {platforms.length > 0 && (
+            <p className="mt-1 text-sm text-ink-600">
+              Selected platforms: {platforms.map((platform) => platformLabels[platform] || platform).join(', ')}
+            </p>
+          )}
+          {platforms.length > 0 && r.QATesters?.length > 0 && (
+            <p className="mt-1 text-xs text-ink-500">
+              Tagged QA testers: {r.QATesters.map((tester) => `${tester.name} (${tester.email})`).join(', ')}
+            </p>
+          )}
+          {platforms.length > 0 && (
+            <>
+            {r.CanTest && r.Status === 'TESTING' && (
+              <div className="mt-4 space-y-3">
+                {requiredQATests.map((test) => {
+                  const attempts = Array.isArray(qaResults[test.key]) ? qaResults[test.key] : [];
+                  const currentAttempts = currentCycleAttempts(test);
+                  const latest = currentAttempts[currentAttempts.length - 1];
+                  const failurePromptOpen = !!qaFailurePrompt[test.key];
+                  return (
+                    <div key={test.key} className="rounded-lg border border-ink-100 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-sm font-medium text-ink-800">{test.label}</p>
+                          {latest && (
+                            <p className={`mt-1 text-xs font-semibold ${latest.result === 'PASSED' ? 'text-green-700' : 'text-red-600'}`}>
+                              Latest: {latest.result === 'PASSED' ? 'Passed' : 'Failed'}
+                              {latest.performedByName ? ` by ${latest.performedByName}` : ''}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex gap-2">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className={latest?.result === 'PASSED' ? '!border-emerald-300 !bg-emerald-600 !text-white hover:!bg-emerald-700' : ''}
+                            loading={qaSaving === test.key}
+                            disabled={!!qaSaving}
+                            onClick={() => recordQaTest(test, 'PASSED')}
+                          >
+                            Passed
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className={latest?.result === 'FAILED' || failurePromptOpen ? '!border-red-300 !bg-red-600 !text-white hover:!bg-red-700' : ''}
+                            disabled={!!qaSaving}
+                            onClick={() => setQaFailurePrompt((current) => ({ ...current, [test.key]: true }))}
+                          >
+                            Failed
+                          </Button>
+                        </div>
+                      </div>
+                      {failurePromptOpen && (
+                        <div className="mt-2 flex flex-col gap-2">
+                          <label className="text-xs font-medium text-ink-600" htmlFor={`qa-failure-${test.key}`}>
+                            Reason for failure <span className="text-red-500">*</span>
+                          </label>
+                          <textarea
+                            id={`qa-failure-${test.key}`}
+                            value={qaReasons[test.key] || ''}
+                            onChange={(e) => setQaReasons((current) => ({ ...current, [test.key]: e.target.value }))}
+                            maxLength={1000}
+                            rows={2}
+                            placeholder="Describe what is not working"
+                            className={`${inputCls} resize-y`}
+                          />
+                          <div className="flex justify-end gap-2">
+                            <Button size="sm" variant="secondary" disabled={!!qaSaving}
+                              onClick={() => setQaFailurePrompt((current) => ({ ...current, [test.key]: false }))}>
+                              Cancel
+                            </Button>
+                            <Button size="sm" variant="danger" loading={qaSaving === test.key}
+                              disabled={!!qaSaving || !(qaReasons[test.key] || '').trim()}
+                              onClick={() => recordQaTest(test, 'FAILED')}>
+                              Record Failed
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      {attempts.length > 0 && (
+                        <div className="mt-3 space-y-1 border-t border-ink-100 pt-2">
+                          {attempts.map((attempt, index) => (
+                            <p key={`${test.key}-${index}`} className="text-xs text-ink-500">
+                              Cycle {Number(attempt.cycle) || 1}, attempt {index + 1}: {attempt.result === 'PASSED' ? 'Passed' : 'Failed'}
+                              {attempt.reason ? ` — ${attempt.reason}` : ''}
+                              {attempt.performedByName ? ` (${attempt.performedByName})` : ''}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {hasFailedCurrentCycle && (
+                  <div className="flex justify-end">
+                    <Button
+                      variant="danger"
+                      loading={qaSaving === 'redeployment'}
+                      disabled={!!qaSaving}
+                      onClick={() => doQaAction('redeployment', 'Redeployment requested. The assigned DevOps person has been notified.')}
+                    >
+                      Redeployment Needed
+                    </Button>
+                  </div>
+                )}
+                <div className="flex justify-end">
+                  <Button
+                    variant="primary"
+                    disabled={!allQATestsPassed || !!qaSaving}
+                    loading={qaSaving === 'complete'}
+                    onClick={() => doQaAction('complete', 'All QA checks passed. Deployment marked successful.')}
+                  >
+                    Mark Testing Successful
+                  </Button>
+                </div>
+                {!allQATestsPassed && (
+                  <p className="text-xs text-ink-500">Each selected platform check must pass in this cycle before testing can be completed. Failed checks can be retested.</p>
+                )}
+              </div>
+            )}
+            {r.CanTest && r.Status === 'DEPLOYED' && (
+              <p className="mt-3 text-sm text-ink-600">Start testing to record the required platform checks.</p>
+            )}
+            {r.Status === 'REDEPLOYMENT_NEEDED' && (
+              <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
+                QA requested a redeployment. The assigned DevOps person must start it before QA testing can continue.
+              </p>
+            )}
+            {(!r.CanTest || r.Status !== 'TESTING') && requiredQATests.map((test) => {
+              const attempts = Array.isArray(qaResults[test.key]) ? qaResults[test.key] : [];
+              const currentAttempts = currentCycleAttempts(test);
+              const latest = currentAttempts[currentAttempts.length - 1];
+              return (
+                <div key={test.key} className="mt-3 rounded-lg border border-ink-100 p-3">
+                  <p className="text-sm font-medium text-ink-800">{test.label}</p>
+                  <p className={`mt-1 text-xs font-semibold ${
+                    latest?.result === 'PASSED' ? 'text-green-700'
+                      : latest?.result === 'FAILED' ? 'text-red-600'
+                        : 'text-ink-400'
+                  }`}>
+                    {latest ? (latest.result === 'PASSED' ? 'Passed' : 'Failed') : `Not tested in cycle ${qaCycle}`}
+                    {latest?.performedByName ? ` by ${latest.performedByName}` : ''}
+                  </p>
+                  {attempts.map((attempt, index) => attempt.reason ? (
+                    <p key={`${test.key}-reason-${index}`} className="mt-1 text-xs text-ink-500">
+                      Cycle {Number(attempt.cycle) || 1}, attempt {index + 1} reason: {attempt.reason}
+                    </p>
+                  ) : null)}
+                </div>
+              );
+            })}
+            {r.Status === 'COMPLETED_SUCCESS' && (
+              <p className="mt-3 text-sm font-medium text-green-700">All required QA checks passed and testing is complete.</p>
+            )}
+            </>
+          )}
+        </Card>
+        {r.ManagerRequired && (
+          <Card className="p-4 border border-warning-bg">
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge status={r.ManagerStatus === 'PENDING' ? 'PENDING_MANAGER' : r.ManagerStatus} />
+              {r.ManagerName && <span className="text-sm text-ink-600">Decided by {r.ManagerName}</span>}
+              {r.ManagerAt && <span className="text-xs text-ink-400">{formatIndiaDateTime(r.ManagerAt)}</span>}
+            </div>
+            {r.ManagerNote && <p className="mt-2 text-sm text-ink-600">Manager note: {r.ManagerNote}</p>}
+            {r.ManagerStatus === 'PENDING' && (
+              <p className="mt-2 text-sm text-ink-600">A Manager must approve this request before DevOps can assign or process it.</p>
+            )}
+          </Card>
+        )}
         <div className="space-y-5">
           <Card className="p-5">
             <h3 className="text-sm font-semibold text-ink-900 mb-3">
@@ -764,7 +1063,15 @@ export default function DeploymentDetail() {
             </h3>
 
             <dl className="space-y-3 text-sm">
-              <DL label="Requester" value={r.RequesterID} />
+              <DL
+                label="Requested by"
+                value={
+                  <div>
+                    <p className="text-ink-700">{r.RequesterName || r.RequesterID || '—'}</p>
+                    {r.RequesterEmail && <p className="text-xs text-ink-400">{r.RequesterEmail}</p>}
+                  </div>
+                }
+              />
               <DL
                 label="Assigned DevOps"
                 value={
@@ -839,7 +1146,9 @@ export default function DeploymentDetail() {
       <ConfirmDialog
         open={!!dialog}
         onClose={() => setDialog(null)}
-        onConfirm={(reason, emailOptions) => doAction(dialog.newStatus, reason, emailOptions)}
+        onConfirm={(reason, emailOptions) => dialog?.managerDecision
+          ? doManagerDecision(dialog.managerDecision, reason)
+          : doAction(dialog.newStatus, reason, emailOptions)}
         email={outcomeOpen ? email : undefined}
         title={dialog?.title}
         description={dialog?.description}

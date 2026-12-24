@@ -15,6 +15,9 @@ Which e-mails OPSFlow sends, to whom, and with what content.
   New registration    To: DevOps admins
   Deployment outcome  (deployed successfully / failed / rolled back)
                       To: requester + assigned DevOps + admin(s)   Cc: everyone else
+  QA redeployment     To: assigned DevOps + requester + original To/Cc
+                      Cc: admins, Manager (when applicable), and requesting QA
+  Redeployment done   To: tagged QA testers, with an instruction to start testing
 
 Sender: always MAIL_FROM_ADDRESS (no-reply@axiotechx.com). The person who raised
 the request is the Reply-To, so replies still reach a human.
@@ -200,7 +203,8 @@ def queue_admin_created_user_email(db: Session, admin: User, user: User) -> None
     ))
 
 
-def _queue(db: Session, mail: Mail, subject: str, to, cc, actor: User | None, record_id: str = "") -> dict:
+def _queue(db: Session, mail: Mail, subject: str, to, cc, actor: User | None,
+           record_id: str = "", send_inline: bool = False) -> dict:
     """Queue the e-mail. Returns a small summary the API passes to the browser."""
     if not to:
         log.warning("No e-mail recipients for '%s' (everyone opted out?) — not sent.", subject)
@@ -210,6 +214,7 @@ def _queue(db: Session, mail: Mail, subject: str, to, cc, actor: User | None, re
         reply_to=_pair(actor) if actor else None,
         from_name=f"{actor.name} via OPSFlow" if actor else settings.MAIL_FROM_NAME,
         record_id=record_id, actor_id=actor.id if actor else "",
+        send_inline=send_inline,
     ))
     return {"queued": True, "to": [n or e for n, e in to], "cc": [n or e for n, e in cc]}
 
@@ -240,6 +245,11 @@ def deployment_created(db: Session, actor: User, dep, fields: dict, send_email: 
                        resubmitted: bool = False) -> dict:
     try:
         to, cc = selected_recipients(db, to_ids, cc_ids, mandatory)
+        waiting_manager = dep.status == "PENDING_MANAGER"
+        taken = {e.lower() for _, e in to + cc}
+        if waiting_manager:
+            to += _dedupe(_users(db, roles=["Manager"], honour_opt_out=False), taken)
+        cc += _dedupe(_users(db, admins_only=True, honour_opt_out=False), taken)
         to, cc = _copy_requester(to, cc, actor)
         env = dep.environment or "—"
         when = fmt_dt(dep.date_time)
@@ -271,11 +281,14 @@ def deployment_created(db: Session, actor: User, dep, fields: dict, send_email: 
             title=f"{dep.id} — {dep.project or 'Deployment'} ({dep.component or '—'}) to {env}",
             accent=DEPLOYMENT_SKY,
             accent_text=DEPLOYMENT_SKY_TEXT,
-            chips=[(env, RED if env.upper() == "PROD" else "#475569"), ("REQUESTED", "#0369a1")],
+            chips=[(env, RED if env.upper() == "PROD" else "#475569"),
+                   ("MANAGER APPROVAL NEEDED" if waiting_manager else "REQUESTED",
+                    "#b45309" if waiting_manager else "#0369a1")],
             greeting="Hello,",
             intro=(f"{actor.name} has {'resubmitted an updated' if resubmitted else 'raised a new'} deployment request "
                    f"for {dep.project or 'an application'} ({env}), scheduled for {when}. "
-                   "Please review the details below and approve or reject it in OPSFlow."),
+                   + ("A Manager must approve it first. Please review the details below in OPSFlow."
+                      if waiting_manager else "Please review the details below and approve or reject it in OPSFlow.")),
             warning=warning,
             sections=[
                 Section("Request summary", rows=[
@@ -296,9 +309,191 @@ def deployment_created(db: Session, actor: User, dep, fields: dict, send_email: 
         )
         subject_type = "Deployment Request Resubmitted" if resubmitted else "Deployment Request"
         subject = f"[OPSFlow] {subject_type} {dep.id} | {dep.project or '-'} ({dep.component or '-'}) | {env} | {when}"
-        return _queue(db, mail, subject, to, cc, actor, dep.id)
+        return _queue(db, mail, subject, to, cc, actor, dep.id, send_inline=mandatory)
     except Exception:
         log.exception("Could not build deployment e-mail for %s", getattr(dep, "id", "?"))
+        return {"queued": False, "to": [], "cc": [], "reason": "The e-mail could not be prepared."}
+
+
+def deployment_redeployment_requested(db: Session, actor: User, dep, failed_checks: list[dict]) -> dict:
+    """Notify deployment participants and include each failed QA check and reason."""
+    try:
+        try:
+            recipients = json.loads(dep.email_recipients or "{}")
+        except (TypeError, ValueError):
+            recipients = {}
+        to, cc = selected_recipients(
+            db, recipients.get("to"), recipients.get("cc"), mandatory=True
+        )
+        taken = {email.lower() for _, email in to + cc}
+        cc += _dedupe(_users(db, admins_only=True, honour_opt_out=False), taken)
+
+        requester = db.get(User, dep.requester_id) if dep.requester_id else None
+        engineer = db.get(User, dep.assigned_devops_id) if dep.assigned_devops_id else None
+        for primary in (engineer, requester):
+            if not primary or not primary.active or not primary.email:
+                continue
+            address = primary.email.lower()
+            if address not in {email.lower() for _, email in to}:
+                cc = [(name, email) for name, email in cc if email.lower() != address]
+                to.append(_pair(primary))
+
+        manager = db.get(User, dep.manager_id) if dep.manager_id else None
+        to, cc = _ensure_copy(to, cc, manager if dep.manager_required else None)
+        to, cc = _ensure_copy(to, cc, actor)
+        env = dep.environment or "—"
+        failed_blocks = [
+            (check.get("label") or "QA check", check.get("reason") or "No failure reason was provided.")
+            for check in failed_checks
+        ]
+        mail = Mail(
+            eyebrow="QA redeployment request",
+            title=f"{dep.id} — Redeployment needed",
+            accent=FAILURE_BG,
+            accent_text=FAILURE_TEXT,
+            chips=[("REDEPLOYMENT NEEDED", RED), (env, RED if env.upper() == "PROD" else "#475569")],
+            greeting="Hello,",
+            intro=(f"{actor.name} has requested a redeployment for {dep.project or 'the application'} "
+                   f"({dep.component or '—'}) in {env}. Please review the failed QA checks and redeploy."),
+            sections=[
+                Section("Deployment summary", rows=[
+                    ("Request ID", dep.id), ("Project / App", dep.project), ("Component", dep.component),
+                    ("Environment", env), ("Requested by", f"{actor.name} ({actor.role})"),
+                    ("Assigned DevOps", engineer.name if engineer else "—"),
+                    ("Originally requested by", requester.name if requester else "—"),
+                ]),
+                Section("Failed QA checks", blocks=failed_blocks),
+            ],
+            cta_label="Review redeployment in OPSFlow",
+            cta_url=_url(f"/deployments/{dep.id}"),
+            sign_name=actor.name, sign_role=actor.role or "", sign_email=actor.email,
+            preheader=f"QA requested a redeployment for {dep.id}; review the failed checks.",
+        )
+        subject = f"[OPSFlow] Redeployment Requested | {dep.id} | {dep.project or '-'} ({dep.component or '-'})"
+        return _queue(db, mail, subject, to, cc, actor, dep.id, send_inline=True)
+    except Exception:
+        log.exception("Could not build deployment redeployment e-mail for %s", getattr(dep, "id", "?"))
+        return {"queued": False, "to": [], "cc": [], "reason": "The e-mail could not be prepared."}
+
+
+def deployment_redeployment_completed(db: Session, actor: User, dep) -> dict:
+    """Tell tagged QA testers a redeployment is complete and testing can resume."""
+    try:
+        try:
+            recipients = json.loads(dep.email_recipients or "{}")
+        except (TypeError, ValueError):
+            recipients = {}
+        to_ids = _ids(recipients.get("to"))
+        cc_ids = _ids(recipients.get("cc"))
+        selected_ids = set(to_ids + cc_ids)
+        original_to, original_cc = selected_recipients(db, to_ids, cc_ids)
+        qa_users = [
+            user for user in _users(db, roles=["QA"], honour_opt_out=False)
+            if user.id in selected_ids
+        ]
+        if not qa_users:
+            log.warning("No active tagged QA recipients for redeployment-completed e-mail %s.", dep.id)
+            return {"queued": False, "to": [], "cc": [], "reason": "No active tagged QA recipients."}
+
+        qa_emails = {user.email.lower() for user in qa_users}
+        to = _dedupe(qa_users, set())
+        cc = [
+            recipient for recipient in original_to + original_cc
+            if recipient[1].lower() not in qa_emails
+        ]
+        taken = {email.lower() for _, email in to + cc}
+        cc += _dedupe(_users(db, admins_only=True, honour_opt_out=False), taken)
+        requester = db.get(User, dep.requester_id) if dep.requester_id else None
+        engineer = db.get(User, dep.assigned_devops_id) if dep.assigned_devops_id else None
+        manager = db.get(User, dep.manager_id) if dep.manager_id else None
+        for participant in (requester, engineer, manager if dep.manager_required else None, actor):
+            to, cc = _ensure_copy(to, cc, participant)
+
+        env = dep.environment or "—"
+        mail = Mail(
+            eyebrow="Redeployment complete",
+            title=f"{dep.id} — Start QA testing",
+            accent=SUCCESS_BG,
+            accent_text=SUCCESS_TEXT,
+            chips=[("REDEPLOYED", "#15803d"), (env, RED if env.upper() == "PROD" else "#475569")],
+            greeting="Hello QA Team,",
+            intro=(f"The redeployment of {dep.project or 'the application'} ({dep.component or '—'}) "
+                   f"to {env} is complete. Please start testing from your side in OPSFlow."),
+            sections=[Section("Redeployment details", rows=[
+                ("Request ID", dep.id), ("Project / App", dep.project), ("Component", dep.component),
+                ("Environment", env), ("Redeployed by", f"{actor.name} ({actor.role})"),
+                ("QA cycle", str(max(1, int(dep.qa_cycle or 1)))),
+            ])],
+            cta_label="Start QA testing in OPSFlow",
+            cta_url=_url(f"/deployments/{dep.id}"),
+            sign_name=actor.name, sign_role=actor.role or "", sign_email=actor.email,
+            preheader=f"Redeployment {dep.id} is complete. QA testing can resume.",
+        )
+        subject = f"[OPSFlow] Redeployment Complete — QA Testing Required | {dep.id} | {dep.project or '-'}"
+        return _queue(db, mail, subject, to, cc, actor, dep.id, send_inline=True)
+    except Exception:
+        log.exception("Could not build redeployment-completed e-mail for %s", getattr(dep, "id", "?"))
+        return {"queued": False, "to": [], "cc": [], "reason": "The e-mail could not be prepared."}
+
+
+def deployment_manager_decision(db: Session, manager: User, dep, decision: str, reason: str) -> dict:
+    """Notify the requester, original recipients, Managers, and admins of the decision."""
+    try:
+        approved = decision == "APPROVE"
+        try:
+            recipients = json.loads(dep.email_recipients or "{}")
+        except (TypeError, ValueError):
+            recipients = {}
+        to, cc = selected_recipients(
+            db, recipients.get("to"), recipients.get("cc"), mandatory=True
+        )
+        taken = {e.lower() for _, e in to + cc}
+        if approved:
+            to += _dedupe(_users(db, admins_only=True, honour_opt_out=False), taken)
+        requester = db.get(User, dep.requester_id) if dep.requester_id else None
+        to, cc = _ensure_copy(to, cc, requester)
+        to, cc = _ensure_copy(to, cc, manager)
+        env = dep.environment or "—"
+        decision_label = "Approved" if approved else "Rejected"
+        intro = (
+            f"{manager.name} has approved deployment request {dep.id} for "
+            f"{dep.project or 'the application'} ({env}). Admin team: please review it in OPSFlow."
+            if approved else
+            f"{manager.name} has rejected deployment request {dep.id} for "
+            f"{dep.project or 'the application'} ({env}). Please review the reason below."
+        )
+        rows = [
+            ("Request ID", dep.id), ("Project / App", dep.project), ("Component", dep.component),
+            ("Environment", env), ("Scheduled for", fmt_dt(dep.date_time)),
+            ("Requested by", f"{requester.name} ({requester.role})" if requester else "—"),
+            ("Decision", decision_label), ("Decided by", f"{manager.name} (Manager)"),
+            ("Decided at", fmt_dt(dep.manager_at)),
+        ]
+        if approved:
+            rows.append(("Next step", "An admin assigns the deployment to a DevOps engineer"))
+        mail = Mail(
+            eyebrow=f"Deployment — Manager {decision_label.lower()}",
+            title=f"{dep.id} — {decision_label}",
+            accent=SUCCESS_BG if approved else FAILURE_BG,
+            accent_text=SUCCESS_TEXT if approved else FAILURE_TEXT,
+            chips=[(f"MANAGER {decision_label.upper()}", "#15803d" if approved else RED),
+                   (env, RED if env.upper() == "PROD" else "#475569")],
+            greeting="Hello,",
+            intro=intro,
+            sections=[Section(
+                "Manager decision",
+                rows=rows,
+                blocks=[("Reason", reason)] if reason else [],
+            )],
+            cta_label="Review deployment in OPSFlow",
+            cta_url=_url(f"/deployments/{dep.id}"),
+            sign_name=manager.name, sign_role="Manager", sign_email=manager.email,
+            preheader=f"{manager.name} {decision_label.lower()} deployment {dep.id}.",
+        )
+        subject = f"[OPSFlow] Deployment {decision_label} by Manager | {dep.id} | {dep.project or '-'}"
+        return _queue(db, mail, subject, to, cc, manager, dep.id, send_inline=True)
+    except Exception:
+        log.exception("Could not build deployment Manager decision e-mail for %s", getattr(dep, "id", "?"))
         return {"queued": False, "to": [], "cc": [], "reason": "The e-mail could not be prepared."}
 
 
@@ -394,6 +589,8 @@ def deployment_outcome(db: Session, actor: User, dep, new_status: str, reason: s
         to, cc = _copy_requester(to, cc, actor)
         # The person who raised the deployment always gets the outcome e-mail.
         to, cc = _ensure_copy(to, cc, db.get(User, dep.requester_id) if dep.requester_id else None)
+        if getattr(dep, "manager_required", False) and dep.manager_id:
+            to, cc = _ensure_copy(to, cc, db.get(User, dep.manager_id))
         env = dep.environment or "—"
         requester = db.get(User, dep.requester_id) if dep.requester_id else None
         engineer = db.get(User, dep.assigned_devops_id) if dep.assigned_devops_id else None
@@ -472,6 +669,8 @@ def access_created(db: Session, actor: User, acc, send_email: bool, to_ids=None,
                    mandatory: bool = False) -> dict:
     try:
         to, cc = selected_recipients(db, to_ids, cc_ids, mandatory)
+        taken = {e.lower() for _, e in to + cc}
+        cc += _dedupe(_users(db, admins_only=True, honour_opt_out=False), taken)
         to, cc = _copy_requester(to, cc, actor)   # the requester also receives the mail
         env = acc.environment or "—"
         waiting_manager = acc.status == "PENDING_MANAGER"
@@ -513,7 +712,7 @@ def access_created(db: Session, actor: User, acc, send_email: bool, to_ids=None,
         )
         kind = "Read / Write Access Request — Manager approval needed" if waiting_manager else "Access Request"
         subject = f"[OPSFlow] {kind} {acc.id} | {acc.access_type or '-'} on {acc.project or '-'} ({env})"
-        return _queue(db, mail, subject, to, cc, actor, acc.id)
+        return _queue(db, mail, subject, to, cc, actor, acc.id, send_inline=mandatory)
     except Exception:
         log.exception("Could not build access e-mail for %s", getattr(acc, "id", "?"))
         return {"queued": False, "to": [], "cc": [], "reason": "The e-mail could not be prepared."}
@@ -680,7 +879,7 @@ def access_manager_decision(db: Session, manager: User, acc, decision: str, reas
         word = "Approved by Manager" if approved else "Rejected by Manager"
         subject = (f"Re: [OPSFlow] Read / Write Access Request {acc.id} | {word} | "
                    f"{acc.access_type or '-'} on {acc.project or '-'} ({env})")
-        return _queue(db, mail, subject, to, cc, manager, acc.id)
+        return _queue(db, mail, subject, to, cc, manager, acc.id, send_inline=True)
     except Exception:
         log.exception("Could not build manager decision e-mail for %s", getattr(acc, "id", "?"))
         return {"queued": False, "to": [], "cc": [], "reason": "The e-mail could not be prepared."}

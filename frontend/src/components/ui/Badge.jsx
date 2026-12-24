@@ -1,16 +1,19 @@
 const STATUS_STYLES = {
   // deployment
   REQUESTED: 'warning',
+  PENDING_MANAGER: 'warning',
   APPROVED: 'info',
   REJECTED: 'danger',
   IN_PROGRESS: 'info',
+  DEPLOYED: 'info',
+  TESTING: 'warning',
+  REDEPLOYMENT_NEEDED: 'danger',
   COMPLETED_SUCCESS: 'success',
   COMPLETED_FAILED: 'danger',
   ROLLED_BACK: 'warning',
 
   // access
   ACCESS_GIVEN: 'success',
-  PENDING_MANAGER: 'warning',
 
   // issue / AWS issue
   OPEN: 'warning',
@@ -35,15 +38,18 @@ const STYLES = {
 
 const LABELS = {
   REQUESTED: 'Requested',
+  PENDING_MANAGER: 'Manager Approval Pending',
   APPROVED: 'Approved',
   REJECTED: 'Rejected',
   IN_PROGRESS: 'In Progress',
+  DEPLOYED: 'Deploy Completed',
+  TESTING: 'QA Testing',
+  REDEPLOYMENT_NEEDED: 'Redeployment Needed',
   COMPLETED_SUCCESS: 'Success',
   COMPLETED_FAILED: 'Failed',
   ROLLED_BACK: 'Rolled Back',
 
   ACCESS_GIVEN: 'Access Given',
-  PENDING_MANAGER: 'Manager Approval Pending',
 
   OPEN: 'Open',
   RESOLVED: 'Resolved',

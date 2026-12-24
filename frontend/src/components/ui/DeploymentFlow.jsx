@@ -5,7 +5,7 @@
  *
  * - Steps that are reached turn GREEN with a tick.   Steps not reached yet stay grey.
  * - The end result (Success / Failed / Rolled back) is NOT shown while the deployment is
- *   still running. It appears only after DevOps clicks it, and only that one is shown.
+ *   still running. It appears only after its workflow is complete.
  * - Rejected: Requested ──── Rejected.
  *
  * File location: frontend/src/components/ui/DeploymentFlow.jsx  (replace the whole file)
@@ -77,18 +77,32 @@ function Line({ on, color = GREEN }) {
   );
 }
 
-export default function DeploymentFlow({ status, rejectionReason }) {
-  const result = RESULTS[status];                 // only set once the deployment has ended / been rejected
+export default function DeploymentFlow({
+  status, rejectionReason, managerRequired, managerStatus, platforms = [], qaCycle = 1,
+}) {
+  const result = RESULTS[status];
   const rejected = status === 'REJECTED';
   const finished = !!result && !rejected;
-  // 0 = Requested, 1 = Approved, 2 = In Progress
-  const rank = finished ? 2 : Math.max(0, STEPS.findIndex((s) => s.key === status));
+  const usesQA = Array.isArray(platforms) && platforms.length > 0;
+  const steps = usesQA
+    ? [
+      ...STEPS,
+      { key: 'DEPLOYED', label: 'Deploy Completed' },
+      { key: 'TESTING', label: 'QA Testing' },
+      ...(status === 'REDEPLOYMENT_NEEDED'
+        ? [{ key: 'REDEPLOYMENT_NEEDED', label: 'Redeployment Needed' }]
+        : []),
+    ]
+    : STEPS;
+  const rank = finished
+    ? steps.length - 1
+    : Math.max(0, steps.findIndex((step) => step.key === status));
 
   return (
     <div className="rounded-xl border border-ink-100 bg-white px-4 py-3.5 shadow-sm">
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
         {/* Requested is always reached — the request exists */}
-        <Node label="Requested" color={GREEN} icon="tick" state={rank === 0 && !rejected && !finished ? 'current' : 'done'} />
+        <Node label="Requested" color={GREEN} icon="tick" state={rank === 0 && status === 'REQUESTED' && !rejected && !finished ? 'current' : 'done'} />
 
         {rejected ? (
           <>
@@ -97,10 +111,32 @@ export default function DeploymentFlow({ status, rejectionReason }) {
           </>
         ) : (
           <>
-            <Line on={rank >= 1} />
-            <Node label="Approved" color={GREEN} icon="tick" state={rank > 1 || finished ? 'done' : rank === 1 ? 'current' : 'todo'} />
-            <Line on={rank >= 2} />
-            <Node label="In Progress" color={GREEN} icon="tick" state={finished ? 'done' : rank === 2 ? 'current' : 'todo'} />
+            {managerRequired && (
+              <>
+                <Line on />
+                <Node
+                  label="Manager Approval"
+                  color={managerStatus === 'REJECTED' ? RED : managerStatus === 'PENDING' ? ORANGE : GREEN}
+                  icon="tick"
+                  state={managerStatus === 'PENDING' ? 'current' : 'done'}
+                />
+              </>
+            )}
+            <Line on={!managerRequired || managerStatus === 'APPROVED' || rank >= 1} />
+            {steps.slice(1).map((step, index) => {
+              const stepRank = index + 1;
+              const state = finished || rank > stepRank
+                ? 'done'
+                : rank === stepRank
+                  ? 'current'
+                  : 'todo';
+              return (
+                <Fragment key={step.key}>
+                  {index > 0 && <Line on={rank >= stepRank} />}
+                  <Node label={step.label} color={GREEN} icon="tick" state={state} />
+                </Fragment>
+              );
+            })}
 
             {/* Success / Failed / Rolled back stay hidden until one of them is clicked */}
             {finished && (
@@ -112,8 +148,12 @@ export default function DeploymentFlow({ status, rejectionReason }) {
           </>
         )}
       </div>
+      {usesQA && Number(qaCycle) > 1 && (
+        <p className="mt-2 text-xs font-medium text-amber-700">Redeployment cycle {qaCycle}</p>
+      )}
       {rejected && <div className="mt-4"><RejectionNotice reason={rejectionReason} /></div>}
     </div>
   );
 }
+import { Fragment } from 'react';
 import RejectionNotice from './RejectionNotice';
