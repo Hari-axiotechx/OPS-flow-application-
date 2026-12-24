@@ -37,6 +37,7 @@ class User(Base):
     password_hash = Column(String(255), nullable=False)
     role = Column(String(20), nullable=True)          # Developer | QA | DevOps | Manager | '' until approved
     requested_role = Column(String(20), nullable=True)
+    level = Column(String(20), nullable=True)  # catalog designation, assigned by admin
     power = Column(Boolean, nullable=False, default=False)   # DevOps "Admin" flag
     active = Column(Boolean, nullable=False, default=False)
     status = Column(String(20), nullable=False, default="PENDING")  # PENDING|APPROVED|REJECTED
@@ -59,6 +60,7 @@ class Deployment(Base):
     id = Column(String(20), primary_key=True)
     project = Column(String(255))
     component = Column(String(255))
+    platforms = Column(Text, nullable=True)  # JSON list: WEB, ANDROID, IOS
     environment = Column(String(50))
     date_time = Column(DateTime(timezone=True))
     github_url = Column(String(500))
@@ -77,14 +79,22 @@ class Deployment(Base):
     additional_info = Column(Text)
     application_change_details = Column(Text)
     attachments = Column(Text)  # JSON: dbFiles[], thirdPartyFiles[], thirdPartyPairs[], envFile, appChangeFile, additionalFile
+    email_recipients = Column(Text, nullable=True)  # JSON {"to": [...], "cc": [...]}
     requester_id = Column(String(20))
     assigned_devops_id = Column(String(20), nullable=True)
-    status = Column(String(30), default="REQUESTED")
+    status = Column(String(30), default="REQUESTED")  # PENDING_MANAGER -> REQUESTED -> ...
     rejection_reason = Column(Text)
     failure_reason = Column(Text)
     rollback_reason = Column(Text)
     resolved_by = Column(String(255))
     resolved_at = Column(DateTime(timezone=True))
+    manager_required = Column(Boolean, nullable=False, default=False)
+    manager_status = Column(String(20), nullable=True)  # PENDING | APPROVED | REJECTED
+    manager_id = Column(String(20), nullable=True)
+    manager_at = Column(DateTime(timezone=True), nullable=True)
+    manager_note = Column(Text, nullable=True)
+    qa_test_results = Column(Text, nullable=True)  # JSON map of platform test attempts
+    qa_cycle = Column(Integer, nullable=False, default=1)
 
     created_by = Column(String(255))
     created_at = Column(DateTime(timezone=True), server_default=func.now())

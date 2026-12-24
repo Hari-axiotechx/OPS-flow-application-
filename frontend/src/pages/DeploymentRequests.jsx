@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useStatusFilter } from '../hooks/useStatusFilter';
 import BackArrow from '../components/ui/BackArrow';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -16,7 +16,9 @@ import { StatusBadge, RecordIdBadge } from '../components/ui/Badge';
 import { SkeletonRow } from '../components/ui/Skeleton';
 import EmptyState from '../components/ui/EmptyState';
 import ErrorState from '../components/ui/ErrorState';
-import EmailNotifyFooter, { useEmailNotify, emailResultText } from '../components/ui/EmailRecipients';
+import EmailNotifyFooter, {
+  useEmailNotify, useEmailRecipients, emailResultText,
+} from '../components/ui/EmailRecipients';
 import { useVoiceForm } from '../voice/useVoiceForm';
 import { voiceForms } from '../voice/voiceForms';
 import {
@@ -26,10 +28,13 @@ import {
 import { formatIndiaDateTime, indiaDateTimeInputValue } from '../utils/indiaTime';
 
 const STATUS_FILTERS = [
-  'ALL',
+  'PENDING_MANAGER',
   'REQUESTED',
   'APPROVED',
   'IN_PROGRESS',
+  'DEPLOYED',
+  'TESTING',
+  'REDEPLOYMENT_NEEDED',
   'COMPLETED_SUCCESS',
   'COMPLETED_FAILED',
   'REJECTED',
@@ -43,6 +48,8 @@ export default function DeploymentRequests() {
 
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [devOpsNames, setDevOpsNames] = useState({});
@@ -53,24 +60,68 @@ export default function DeploymentRequests() {
   const canCreateDeployment =
     isRequesterRole(user?.role);
 
-  async function load() {
+  const appFilter = params.get('app') || '';
+  const componentFilter = params.get('component') || '';
+  const deploymentView = params.get('view') === 'raised' ? 'raised' : 'all';
+  const statusQuery = statusFilter.selected.join(',');
+
+  const load = useCallback(async () => {
     setLoading(true);
+    setHasMore(false);
     setError(null);
 
     try {
-      const data = await deploymentService.list();
-      setRecords(data);
+      const data = await deploymentService.list({
+        limit: 20,
+        offset: 0,
+        status: statusQuery,
+        app: appFilter,
+        component: componentFilter,
+        view: deploymentView === 'raised' ? 'raised' : '',
+      });
+      setRecords(Array.isArray(data) ? data : data.records || []);
+      setHasMore(!Array.isArray(data) && !!data.hasMore);
     } catch (e) {
       setError(e.message);
     } finally {
       setLoading(false);
     }
-  }
+  }, [appFilter, componentFilter, deploymentView, statusQuery]);
+
+  const loadMore = useCallback(async () => {
+    if (loading || loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const data = await deploymentService.list({
+        limit: 10,
+        offset: records.length,
+        status: statusQuery,
+        app: appFilter,
+        component: componentFilter,
+        view: deploymentView === 'raised' ? 'raised' : '',
+      });
+      const nextRecords = Array.isArray(data) ? data : data.records || [];
+      setRecords((current) => [...current, ...nextRecords]);
+      setHasMore(!Array.isArray(data) && !!data.hasMore);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [appFilter, componentFilter, deploymentView, hasMore, loading, loadingMore, records.length, statusQuery]);
 
   useEffect(() => {
     load();
+  }, [load]);
+
+  useEffect(() => {
     const refresh = () => load();
     window.addEventListener('opsflow:data-changed', refresh);
+    return () => window.removeEventListener('opsflow:data-changed', refresh);
+  }, [load]);
+
+  useEffect(() => {
     refreshConfig?.();
     userService
       .listDevOps()
@@ -78,7 +129,6 @@ export default function DeploymentRequests() {
         setDevOpsNames(Object.fromEntries((list || []).map((u) => [u.id, u.name])))
       )
       .catch(() => {});
-    return () => window.removeEventListener('opsflow:data-changed', refresh);
   }, []);
 
   useEffect(() => {
@@ -92,13 +142,27 @@ export default function DeploymentRequests() {
 
   // Application filter (last item of the filter row). Default = all applications.
   // Kept in the URL like the status filter:  /deployments?app=PG-Desk
-  const appFilter = params.get('app') || '';
   function changeApp(value) {
     const next = new URLSearchParams(params);
     if (value) next.set('app', value);
     else next.delete('app');
     setParams(next);
   }
+  function changeComponent(value) {
+    const next = new URLSearchParams(params);
+    if (value) next.set('component', value);
+    else next.delete('component');
+    setParams(next);
+  }
+  function changeDeploymentView(value) {
+    const next = new URLSearchParams(params);
+    if (value === 'raised') next.set('view', 'raised');
+    else next.delete('view');
+    setParams(next);
+  }
+  const selectedStatus = statusFilter.selected.length > 1
+    ? '__multiple__'
+    : statusFilter.selected[0] || '';
   const appOptions = useMemo(() => {
     const names = [...(config?.applications || [])];
     records.forEach((r) => {
@@ -111,9 +175,11 @@ export default function DeploymentRequests() {
     return records.filter(
       (r) =>
         statusFilter.matches(r.Status) &&
+        (deploymentView !== 'raised' || r.RequesterID === user?.id) &&
+        (!componentFilter || r.Component === componentFilter) &&
         (!appFilter || String(r.Project || '').toLowerCase() === appFilter.toLowerCase())
     );
-  }, [records, statusFilter.selected, appFilter]);
+  }, [records, statusFilter.selected, componentFilter, appFilter, deploymentView, user?.id]);
 
   return (
     <div className="space-y-5 animate-fade-in">
@@ -127,7 +193,7 @@ export default function DeploymentRequests() {
 
           <p className="text-sm text-ink-400 mt-0.5">
             {canCreateDeployment
-              ? 'Only the deployments you requested are shown here.'
+              ? 'View deployments raised by you or shared with you. Open one to see who requested it.'
               : 'Track deployments from request through rollout.'}
           </p>
         </div>
@@ -140,42 +206,55 @@ export default function DeploymentRequests() {
       </div>
 
 
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {STATUS_FILTERS.map((s) => (
-          <button
-            key={s}
-            type="button"
-            onClick={() => statusFilter.toggle(s)}
-            className={`
-              shrink-0
-              px-3
-              py-1.5
-              rounded-lg
-              text-xs
-              font-semibold
-              border
-              transition-colors
-
-              ${
-                statusFilter.isActive(s)
-                  ? 'bg-ink-900 text-white border-ink-900'
-                  : 'bg-white text-ink-600 border-ink-200 hover:bg-ink-50'
-              }
-            `}
-          >
-            {s === 'ALL'
-              ? 'All'
-              : s.replaceAll('_', ' ')}
-          </button>
-        ))}
-
-        {/* Application filter — last in the row, default "All applications" */}
+      <div className="flex flex-wrap items-center gap-2 pb-1">
+        {canCreateDeployment && (
+          <div className="inline-flex rounded-lg border border-ink-200 bg-white p-1" role="group" aria-label="Deployment ownership filter">
+            {[
+              ['all', 'All deployments'],
+              ['raised', 'My deployments'],
+            ].map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={deploymentView === value}
+                onClick={() => changeDeploymentView(value)}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  deploymentView === value
+                    ? 'bg-brand-500 text-white'
+                    : 'text-ink-600 hover:bg-ink-50'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+        <select
+          value={selectedStatus}
+          onChange={(e) => statusFilter.setStatus(e.target.value)}
+          aria-label="Filter by status"
+          className="min-w-40 px-3 py-2 rounded-lg text-sm font-medium border border-ink-200 bg-white text-ink-700 focus:outline-none focus:border-brand-500"
+        >
+          <option value="">All statuses</option>
+          {statusFilter.selected.length > 1 && <option value="__multiple__" disabled>Multiple statuses (saved filter)</option>}
+          {STATUS_FILTERS.map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}
+        </select>
+        <select
+          value={componentFilter}
+          onChange={(e) => changeComponent(e.target.value)}
+          aria-label="Filter by component"
+          className="min-w-40 px-3 py-2 rounded-lg text-sm font-medium border border-ink-200 bg-white text-ink-700 focus:outline-none focus:border-brand-500"
+        >
+          <option value="">All components</option>
+          <option value="Frontend">Frontend</option>
+          <option value="Backend">Backend</option>
+        </select>
         <select
           value={appFilter}
           onChange={(e) => changeApp(e.target.value)}
           aria-label="Filter by application"
           title="Filter by application"
-          className="shrink-0 ml-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-ink-200 bg-white text-ink-600 hover:bg-ink-50 focus:outline-none focus:border-brand-500"
+          className="min-w-48 px-3 py-2 rounded-lg text-sm font-medium border border-ink-200 bg-white text-ink-700 focus:outline-none focus:border-brand-500"
         >
           <option value="">All applications</option>
           {appOptions.map((a) => (
@@ -218,6 +297,10 @@ export default function DeploymentRequests() {
 
             <span className="w-28">
               Component
+            </span>
+
+            <span className="w-48">
+              Requested by
             </span>
 
             <span className="w-40">
@@ -283,7 +366,6 @@ export default function DeploymentRequests() {
                     />
                   </span>
 
-
                   <span
                     className="
                       flex-1
@@ -302,6 +384,14 @@ export default function DeploymentRequests() {
                     </span>
                   </span>
 
+                  <span className="md:w-48 min-w-0">
+                    <span className="block text-xs text-ink-700 truncate">
+                      {r.RequesterName || r.RequesterID || '—'}
+                    </span>
+                    <span className="block text-xs text-ink-400 truncate">
+                      {r.RequesterEmail || '—'}
+                    </span>
+                  </span>
 
                   <span
                     className="
@@ -333,6 +423,13 @@ export default function DeploymentRequests() {
         </Card>
       )}
 
+      {!error && !loading && hasMore && (
+        <div className="flex justify-center">
+          <Button variant="secondary" loading={loadingMore} onClick={loadMore}>
+            +10 more requests
+          </Button>
+        </div>
+      )}
 
       <DeploymentRequestModal
         open={createOpen}
@@ -606,6 +703,8 @@ function emptyDeploymentForm() {
   return {
     project: '',
     component: 'Frontend',
+    platformTestingApplicable: false,
+    platforms: [],
     environment: DEFAULT_ENVIRONMENT,
     dateTime: minDateTimeLocal(),
     githubUrl: '',
@@ -618,6 +717,8 @@ function emptyDeploymentForm() {
     ...backendOnlyReset(),
 
     applicationChangeDetails: '',
+    applicationChangeFile: null,
+    applicationChangeTab: 'text',
     additionalInfo: '',
     assignedDevOpsId: '',
   };
@@ -652,10 +753,13 @@ function formFromDeploymentRecord(record) {
   );
   const thirdPartyFile = attachments.thirdPartyFiles?.[0] || null;
   const thirdPartyPairs = (attachments.thirdPartyPairs || []).map((pair) => ({ ...newPairRow(), ...pair }));
+  const applicationChangeFile = attachments.appChangeFile || null;
   return {
     ...emptyDeploymentForm(),
     project: record.Project || '',
     component: record.Component || 'Frontend',
+    platformTestingApplicable: Array.isArray(record.Platforms) && record.Platforms.length > 0,
+    platforms: Array.isArray(record.Platforms) ? record.Platforms : [],
     environment: normalizeEnvironment(record.Environment),
     dateTime: scheduledDateTime,
     githubUrl: record.GitHubURL || '',
@@ -678,6 +782,8 @@ function formFromDeploymentRecord(record) {
     envFiles,
     envVars: envVars.length ? envVars : [EMPTY_ENV_VAR_ROW()],
     applicationChangeDetails: record.ApplicationChangeDetails || '',
+    applicationChangeFile,
+    applicationChangeTab: applicationChangeFile ? 'file' : 'text',
     additionalInfo: record.AdditionalInfo || '',
   };
 }
@@ -825,6 +931,67 @@ function ThirdPartyApiInput({ form, set }) {
   );
 }
 
+function ApplicationChangeInput({ form, set }) {
+  const tab = form.applicationChangeTab || 'text';
+  const tabCls = active =>
+    `flex-1 rounded-lg border py-2 text-xs font-semibold transition-colors ${
+      active ? 'border-ink-700 bg-ink-700 text-white' : 'border-ink-200 bg-white text-ink-600 hover:bg-ink-50'
+    }`;
+  return (
+    <div className="space-y-3">
+      <div className="flex gap-1.5">
+        <button type="button" aria-pressed={tab === 'text'} onClick={() => set('applicationChangeTab', 'text')} className={tabCls(tab === 'text')}>
+          Text
+        </button>
+        <button type="button" aria-pressed={tab === 'file'} onClick={() => set('applicationChangeTab', 'file')} className={tabCls(tab === 'file')}>
+          Upload a file
+        </button>
+      </div>
+      {tab === 'text' ? (
+        <div>
+          <textarea
+            className={`${inputCls} min-h-[96px] resize-y`}
+            value={form.applicationChangeDetails}
+            onChange={event => set('applicationChangeDetails', event.target.value)}
+            maxLength={300}
+            required
+            rows={3}
+            placeholder="Describe the application changes included in this deployment."
+          />
+          <p className="mt-1 text-right text-[11px] text-ink-400">
+            {(form.applicationChangeDetails || '').length} / 300 characters
+          </p>
+        </div>
+      ) : (
+        <div>
+          {form.applicationChangeFile ? (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 text-sm">
+              <span className="truncate text-ink-800">📄 {form.applicationChangeFile.name}</span>
+              <button type="button" onClick={() => set('applicationChangeFile', null)}
+                className="shrink-0 text-xs font-semibold text-red-600 hover:text-red-700">Remove</button>
+            </div>
+          ) : (
+            <label className={`${inputCls} flex cursor-pointer items-center justify-center gap-2 border-dashed text-ink-500 hover:bg-ink-50`}>
+              📎 Click to upload a file
+              <input type="file" className="hidden" onChange={async event => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (!file) return;
+                try {
+                  set('applicationChangeFile', await fileToAttachment(file));
+                } catch (error) {
+                  window.alert(error.message);
+                }
+              }} />
+            </label>
+          )}
+          <p className="mt-1 text-[11px] text-ink-400">Required when file mode is selected. One file, up to 5 MB.</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function DeploymentRequestModal({
   open,
   onClose,
@@ -840,6 +1007,7 @@ export function DeploymentRequestModal({
   const [form, setForm] = useState(emptyDeploymentForm());
 
   const email = useEmailNotify(open, { mandatory: true });
+  const { people: emailPeople } = useEmailRecipients(open);
 
   const [loading, setLoading] = useState(false);
   const [conflict, setConflict] = useState(null);
@@ -904,6 +1072,9 @@ export function DeploymentRequestModal({
       setForm((current) => {
         const { envVarsAdd, ...rest } = patch;
         const next = { ...current, ...rest };
+        if (Object.prototype.hasOwnProperty.call(rest, 'applicationChangeDetails')) {
+          next.applicationChangeTab = 'text';
+        }
         if (rest.component === 'Frontend') {
           Object.assign(next, backendOnlyReset());
         }
@@ -933,6 +1104,9 @@ export function DeploymentRequestModal({
     }
 
     if (!form.project) return toast.error('Project / App is required.');
+    if (form.platformTestingApplicable && !form.platforms.length) {
+      return toast.error('Select at least one platform for dependent platform testing.');
+    }
     if (!form.dateTime) return toast.error('Date & Time is required.');
     if (!form.githubUrl.trim()) return toast.error('GitHub Repository URL is required.');
     if (!form.githubBranch.trim()) return toast.error('GitHub Branch is required.');
@@ -940,8 +1114,15 @@ export function DeploymentRequestModal({
       return toast.error('Pull Request URL is required for PROD deployments.');
     }
 
-    if (countWords(form.applicationChangeDetails) > 500) {
-      return toast.error('Application Change Details must be 500 words or fewer.');
+    const hasApplicationChangeText = form.applicationChangeTab !== 'file'
+      && !!form.applicationChangeDetails.trim();
+    const hasApplicationChangeFile = form.applicationChangeTab === 'file'
+      && !!form.applicationChangeFile;
+    if (!hasApplicationChangeText && !hasApplicationChangeFile) {
+      return toast.error('Application Change Details are required. Enter text or upload a file.');
+    }
+    if (form.applicationChangeTab !== 'file' && form.applicationChangeDetails.length > 300) {
+      return toast.error('Application Change Details must be 300 characters or fewer.');
     }
     if (countWords(form.additionalInfo) > 500) {
       return toast.error('Additional Information must be 500 words or fewer.');
@@ -983,6 +1164,11 @@ export function DeploymentRequestModal({
 
     const emailError = email.validate();
     if (emailError) return toast.error(emailError);
+    const selectedRecipients = new Set([...email.to, ...email.cc]);
+    if (form.platformTestingApplicable
+      && !emailPeople.some((person) => person.role === 'QA' && selectedRecipients.has(person.id))) {
+      return toast.error('Select at least one QA person in the email To or Cc list so they can test this deployment.');
+    }
 
     setLoading(true);
 
@@ -1003,10 +1189,14 @@ export function DeploymentRequestModal({
           ? { thirdPartyPairs: form.thirdPartyPairs.filter((p) => p.key.trim()).map((p) => ({ key: p.key.trim(), value: p.value })) }
           : {}),
         ...(backend && form.envVarChange && form.envVarMode === 'file' && form.envFiles.length ? { envFiles: form.envFiles } : {}),
+        ...(form.applicationChangeTab === 'file' && form.applicationChangeFile
+          ? { appChangeFile: form.applicationChangeFile }
+          : {}),
       };
 
       const payload = {
         ...form,
+        applicationChangeDetails: form.applicationChangeTab === 'file' ? '' : form.applicationChangeDetails,
         envVarDetails,
         attachments,
         dbChangeFileName: form.dbFiles.map((f) => f.name).join(', ').slice(0, 255),
@@ -1016,6 +1206,8 @@ export function DeploymentRequestModal({
       };
       delete payload.envVars;
       delete payload.envVarMode;
+      delete payload.applicationChangeFile;
+      delete payload.applicationChangeTab;
       delete payload.dbFiles;
       delete payload.thirdPartyFile;
       delete payload.thirdPartyPairs;
@@ -1059,7 +1251,13 @@ export function DeploymentRequestModal({
       width="max-w-[1400px]"
       variant="brand"
       footer={
-        <EmailNotifyFooter email={email} open={open} application={form.project}>
+        <EmailNotifyFooter
+          email={email}
+          open={open}
+          application={form.project}
+          managerApproval
+          requireQA={form.platformTestingApplicable}
+        >
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={onClose}>
               Cancel
@@ -1153,6 +1351,80 @@ export function DeploymentRequestModal({
               </option>
             </select>
           </Field>
+
+          <div className="col-span-2">
+            <label className="block text-xs font-medium text-ink-600 mb-1.5">
+              Dependent Platform Testing
+            </label>
+            <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Dependent Platform Testing">
+              {[
+                [true, 'Applicable for testing'],
+                [false, 'Not applicable for testing'],
+              ].map(([value, label]) => {
+                const selected = form.platformTestingApplicable === value;
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => setForm((current) => ({
+                      ...current,
+                      platformTestingApplicable: value,
+                      ...(value ? {} : { platforms: [] }),
+                    }))}
+                    className={`rounded-lg border px-3 py-2 text-sm font-medium ${
+                      selected
+                        ? 'border-brand-300 bg-brand-50 text-brand-700'
+                        : 'border-ink-200 bg-white text-ink-600 hover:bg-ink-50'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            {form.platformTestingApplicable && (
+              <>
+                <p className="mt-2 text-xs text-ink-500">Select applicable platforms for QA testing:</p>
+                <div className="mt-1.5 flex flex-wrap gap-2">
+                  {[
+                    ['WEB', 'Web'],
+                    ['ANDROID', 'Android'],
+                    ['IOS', 'iOS'],
+                  ].map(([value, label]) => {
+                    const checked = form.platforms.includes(value);
+                    return (
+                      <label
+                        key={value}
+                        className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm cursor-pointer ${
+                          checked
+                            ? 'border-brand-300 bg-brand-50 text-brand-700'
+                            : 'border-ink-200 bg-white text-ink-600'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => set(
+                            'platforms',
+                            e.target.checked
+                              ? [...form.platforms, value]
+                              : form.platforms.filter((platform) => platform !== value)
+                          )}
+                          className="accent-brand-600"
+                        />
+                        {label}
+                      </label>
+                    );
+                  })}
+                </div>
+                <p className="mt-1 text-[11px] text-ink-400">
+                  Include at least one QA person in To or Cc when testing applies.
+                </p>
+              </>
+            )}
+          </div>
 
           <Field
             label="Environment"
@@ -1402,13 +1674,8 @@ export function DeploymentRequestModal({
           />
         )}
 
-        <Field label="Application Change Details">
-          <WordLimitTextarea
-            value={form.applicationChangeDetails}
-            onChange={(v) => set('applicationChangeDetails', v)}
-            limit={500}
-            rows={3}
-          />
+        <Field label="Application Change Details" required>
+          <ApplicationChangeInput form={form} set={set} />
         </Field>
 
         <Field label="Additional Information">

@@ -20,6 +20,7 @@ const KIND_STYLE = {
   aws: { icon: '☁️', dot: 'bg-danger' },
   user: { icon: '👤', dot: 'bg-success' },
   application: { icon: '🧩', dot: 'bg-brand-500' },
+  software: { icon: '💻', dot: 'bg-brand-500' },
   email: { icon: '✉️', dot: 'bg-danger' },
   info: { icon: '🔔', dot: 'bg-ink-400' },
 };

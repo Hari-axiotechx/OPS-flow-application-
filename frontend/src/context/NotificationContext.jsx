@@ -56,7 +56,7 @@ function playNotificationSound() {
 }
 
 // How often to check the server for new notifications while logged in.
-const POLL_MS = 8000;
+const POLL_MS = 15_000;
 
 export function NotificationProvider({ children }) {
   const { user, refreshConfig } = useAuth();
@@ -70,6 +70,8 @@ export function NotificationProvider({ children }) {
 
   // Remember what we've already seen so we only toast truly new items.
   const seenIds = useRef(new Set());
+  const deletingIds = useRef(new Set());
+  const deletedIds = useRef(new Set());
   const toastRef = useRef(toast);
   const refreshConfigRef = useRef(refreshConfig);
   toastRef.current = toast;
@@ -80,7 +82,9 @@ export function NotificationProvider({ children }) {
     if (!user) return;
     try {
       const data = await notificationService.list(50);
-      const items = data?.items || [];
+      const receivedItems = data?.items || [];
+      const items = receivedItems.filter((n) => !deletedIds.current.has(n.id));
+      const hiddenUnreadCount = receivedItems.filter((n) => deletedIds.current.has(n.id) && !n.read).length;
 
       if (!firstLoad.current) {
         const fresh = items.filter((n) => !n.read && !seenIds.current.has(n.id));
@@ -107,7 +111,7 @@ export function NotificationProvider({ children }) {
       firstLoad.current = false;
 
       setNotifications(items);
-      setUnreadCount(data?.unreadCount || 0);
+      setUnreadCount(Math.max(0, (data?.unreadCount || 0) - hiddenUnreadCount));
     } catch (error) {
       // Never break the page because notifications failed.
       console.error('Failed to load notifications:', error);
@@ -120,6 +124,8 @@ export function NotificationProvider({ children }) {
       setNotifications([]);
       setUnreadCount(0);
       seenIds.current = new Set();
+      deletingIds.current = new Set();
+      deletedIds.current = new Set();
       firstLoad.current = true;
       return undefined;
     }
@@ -161,15 +167,25 @@ export function NotificationProvider({ children }) {
 
   // The delete (bin) symbol: removes the notification for good.
   const deleteNotification = useCallback(async (id) => {
+    if (deletingIds.current.has(id)) return;
+    const target = notifications.find((n) => n.id === id);
+    deletingIds.current.add(id);
+    deletedIds.current.add(id);
+    setNotifications((cur) => cur.filter((n) => n.id !== id));
+    seenIds.current.add(id);
+    if (target && !target.read) setUnreadCount((count) => Math.max(0, count - 1));
     try {
       await notificationService.remove(id);
-      const target = notifications.find((n) => n.id === id);
-      setNotifications((cur) => cur.filter((n) => n.id !== id));
-      seenIds.current.add(id);
-      if (target && !target.read) setUnreadCount((count) => Math.max(0, count - 1));
     } catch (e) {
+      deletedIds.current.delete(id);
+      if (target) {
+        setNotifications((cur) => cur.some((n) => n.id === id) ? cur : [...cur, target]);
+        if (!target.read) setUnreadCount((count) => count + 1);
+      }
       toastRef.current?.error?.(e.message || 'Could not delete notification.');
       await load();
+    } finally {
+      deletingIds.current.delete(id);
     }
   }, [load, notifications]);
 

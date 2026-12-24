@@ -232,7 +232,14 @@ export function emailResultText(res) {
   return ` Email is being sent to ${n} ${n === 1 ? 'person' : 'people'}.`;
 }
 
-export default function EmailNotifyFooter({ email, children, open = true, application = '' }) {
+export default function EmailNotifyFooter({
+  email,
+  children,
+  open = true,
+  application = '',
+  managerApproval = false,
+  requireQA = false,
+}) {
   const { people, loading, error } = useEmailRecipients(open && email.active);
   const { user, config } = useAuth();
   const appliedApplication = useRef('');
@@ -290,6 +297,21 @@ export default function EmailNotifyFooter({ email, children, open = true, applic
             {email.mandatory ? 'An email is always sent for this request. ' : ''}
             Selected people receive this email. Deployment requesters also receive a copy. Sent from no-reply@axiotechx.com; replies go to you.
           </p>
+          {requireQA && (
+            <p className="sm:col-span-2 -mt-2 text-[11px] text-amber-700">
+              Include at least one QA person in To or Cc. Only tagged QA people can perform the deployment tests.
+            </p>
+          )}
+          {managerApproval && user?.role !== 'Manager' && (
+            <p className="sm:col-span-2 -mt-2 text-[11px] text-amber-700 break-words">
+              Manager approval email also goes to:{' '}
+              {loading ? 'Loading active Managers…' : (
+                people.filter((person) => person.role === 'Manager')
+                  .map((person) => `${person.name} (${person.email})`)
+                  .join(', ') || 'No active Manager is available.'
+              )}
+            </p>
+          )}
         </div>
       )}
 

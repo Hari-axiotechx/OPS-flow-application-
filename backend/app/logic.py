@@ -12,7 +12,7 @@ import random
 import re
 from urllib.parse import urlparse
 
-from sqlalchemy import or_, String, Text
+from sqlalchemy import func, or_, String, Text
 from sqlalchemy.orm import Session, defer
 
 from .models import (
@@ -50,9 +50,12 @@ def _app_email_config_key(prefix: str, application: str) -> str:
     return prefix + digest
 
 DEPLOYMENT_TRANSITIONS = {
+    # PENDING_MANAGER has no DevOps transitions: only a Manager decision can
+    # move it into the normal deployment workflow.
     "REQUESTED": ["APPROVED", "REJECTED"],
     "APPROVED": ["IN_PROGRESS"],
-    "IN_PROGRESS": ["COMPLETED_SUCCESS", "COMPLETED_FAILED", "ROLLED_BACK"],
+    "IN_PROGRESS": ["DEPLOYED", "COMPLETED_SUCCESS", "COMPLETED_FAILED", "ROLLED_BACK"],
+    "REDEPLOYMENT_NEEDED": ["IN_PROGRESS"],
 }
 ACCESS_TRANSITIONS = {
     # PENDING_MANAGER is deliberately missing: only a Manager can move a Read / Write
@@ -152,7 +155,9 @@ def get_audit_trail(db: Session, record_id: str) -> list[dict]:
 
 STATUS_LABELS = {
     "REQUESTED": "Requested", "APPROVED": "Approved", "REJECTED": "Rejected",
-    "IN_PROGRESS": "In progress", "COMPLETED_SUCCESS": "Deployed successfully",
+    "IN_PROGRESS": "In progress", "DEPLOYED": "Deploy completed",
+    "TESTING": "QA testing", "REDEPLOYMENT_NEEDED": "Redeployment needed",
+    "COMPLETED_SUCCESS": "Deployed successfully",
     "COMPLETED_FAILED": "Deployment failed", "ROLLED_BACK": "Rolled back",
     "ACCESS_GIVEN": "Access given", "OPEN": "Open", "RESOLVED": "Resolved",
     "PENDING_MANAGER": "Waiting for Manager approval",
@@ -219,9 +224,12 @@ def handle_mark_notification_read(db: Session, body: dict, ctx: Ctx) -> dict:
 
 def handle_delete_notification(db: Session, body: dict, ctx: Ctx) -> dict:
     user = require_auth(ctx)
-    n = db.get(Notification, body.get("id"))
-    if not n or n.recipient_id != user.id:
+    notification_id = body.get("id")
+    if not isinstance(notification_id, str) or not notification_id:
         raise ApiError("Notification not found.")
+    n = db.get(Notification, notification_id)
+    if not n or n.recipient_id != user.id:
+        return {"id": notification_id}
     db.delete(n)
     return {"id": n.id}
 
@@ -293,9 +301,83 @@ def can_view_record(user: User, rtype: str) -> bool:
 
 
 def sees_all_records(user: User) -> bool:
-    """DevOps engineers and the Admin see every deployment / access / AWS request.
-    Developers and QA only see the requests they raised themselves."""
+    """DevOps engineers and the Admin see every deployment / access / AWS request."""
     return bool(user) and (user.role == "DevOps" or is_admin(user))
+
+
+def _deployment_recipient_ids(dep) -> set[str]:
+    try:
+        recipients = json.loads(getattr(dep, "email_recipients", "") or "{}")
+    except (TypeError, ValueError):
+        recipients = {}
+    return set(email_events._ids(recipients.get("to")) + email_events._ids(recipients.get("cc")))
+
+
+def _deployment_qa_users(db: Session, dep) -> list[User]:
+    recipient_ids = _deployment_recipient_ids(dep)
+    if not recipient_ids:
+        return []
+    return (
+        db.query(User)
+        .filter(
+            User.id.in_(recipient_ids), User.role == "QA", User.active.is_(True),
+            User.status == "APPROVED", User.deleted.is_(False),
+        )
+        .order_by(User.name)
+        .all()
+    )
+
+
+def _required_qa_tests(platforms) -> list[dict]:
+    if isinstance(platforms, str):
+        try:
+            platforms = json.loads(platforms or "[]")
+        except (TypeError, ValueError):
+            platforms = []
+    selected = {str(platform).upper() for platform in platforms or []}
+    checks = []
+    if "WEB" in selected:
+        checks.append({"key": "web_app", "platform": "WEB", "label": "Test the deployed web application"})
+    if "ANDROID" in selected:
+        checks.extend([
+            {"key": "android_play_store", "platform": "ANDROID", "label": "Test the current Play Store version"},
+            {"key": "android_new_apk", "platform": "ANDROID", "label": "Test the new APK"},
+        ])
+    if "IOS" in selected:
+        checks.extend([
+            {"key": "ios_app_store", "platform": "IOS", "label": "Test the current App Store version"},
+            {"key": "ios_testflight", "platform": "IOS", "label": "Test the new TestFlight build"},
+        ])
+    return checks
+
+
+def _qa_test_attempts(dep) -> dict:
+    try:
+        results = json.loads(getattr(dep, "qa_test_results", None) or "{}")
+    except (TypeError, ValueError):
+        raise ApiError("Saved QA test results are invalid.")
+    if not isinstance(results, dict):
+        raise ApiError("Saved QA test results are invalid.")
+    for attempts in results.values():
+        if not isinstance(attempts, list) or any(not isinstance(item, dict) for item in attempts):
+            raise ApiError("Saved QA test results are invalid.")
+    return results
+
+
+def _require_deployment_qa(db: Session, dep, ctx: Ctx) -> User:
+    user = require_role(ctx, ["QA"])
+    if user.id not in _deployment_recipient_ids(dep):
+        raise ApiError("Only QA users selected in this deployment's To or Cc list can test it.")
+    if user not in _deployment_qa_users(db, dep):
+        raise ApiError("Your QA account is no longer active for this deployment.")
+    return user
+
+
+def _notify_deployment_qa_participants(db: Session, dep, title: str, message: str, actor: User):
+    recipient_ids = [dep.requester_id, dep.assigned_devops_id]
+    recipient_ids.extend(qa.id for qa in _deployment_qa_users(db, dep))
+    notify(db, recipient_ids, title, message, kind="deployment",
+           link=f"/deployments/{dep.id}", record_id=dep.id, actor=actor)
 
 
 def can_view_item(user: User, rtype: str, obj) -> bool:
@@ -304,8 +386,11 @@ def can_view_item(user: User, rtype: str, obj) -> bool:
         return False
     if sees_all_records(user) or getattr(obj, "requester_id", None) == user.id:
         return True
-    # A Manager can open every Read / Write access request (they approve them).
-    return rtype == "ACCESS" and is_manager(user) and bool(getattr(obj, "manager_required", False))
+    if rtype in ("ACCESS", "DEPLOYMENT") and is_manager(user) and bool(
+        getattr(obj, "manager_required", False)
+    ):
+        return True
+    return rtype == "DEPLOYMENT" and user.id in _deployment_recipient_ids(obj)
 
 
 def active_devops_users(db: Session) -> list[dict]:
@@ -570,13 +655,21 @@ def handle_get_config(db: Session) -> dict:
     }
 
 
-def handle_list_records(db: Session, params: dict, ctx: Ctx) -> list[dict]:
+def handle_list_records(db: Session, params: dict, ctx: Ctx) -> list[dict] | dict:
     user = require_auth(ctx)
     rtype = params.get("type")
     if rtype not in LISTABLE_TYPES:
         raise ApiError(f"Unknown record type: {rtype}")
+    paginated_deployments = rtype == "DEPLOYMENT" and params.get("limit") not in (None, "")
+    limit = None
+    offset = 0
+    if paginated_deployments:
+        try:
+            limit = max(1, min(100, int(params.get("limit"))))
+            offset = max(0, int(params.get("offset") or 0))
+        except (TypeError, ValueError):
+            raise ApiError("Deployment list pagination values must be valid integers.")
     include_deleted = str(params.get("includeDeleted")) == "true"
-    # Developer / QA always get only their own requests, whatever the browser asks for.
     mine_only = str(params.get("mineOnly")) == "true" or not sees_all_records(user)
     status = params.get("status")
 
@@ -588,11 +681,62 @@ def handle_list_records(db: Session, params: dict, ctx: Ctx) -> list[dict]:
     if not include_deleted and hasattr(model, "deleted"):
         q = q.filter(model.deleted.is_(False))
     if status:
-        q = q.filter(model.status == status)
-    if mine_only:
-        q = q.filter(model.requester_id == user.id)
-    rows = q.order_by(model.created_at.desc()).all()
-    return [_to_dict(r, rtype) for r in rows]
+        if paginated_deployments:
+            statuses = [value.strip() for value in str(status).split(",") if value.strip()]
+            if statuses:
+                q = q.filter(model.status.in_(statuses))
+        else:
+            q = q.filter(model.status == status)
+    if paginated_deployments:
+        if mine_only:
+            visible_to_user = [
+                Deployment.requester_id == user.id,
+                Deployment.email_recipients.contains(f'"{user.id}"'),
+            ]
+            if is_manager(user):
+                visible_to_user.append(Deployment.manager_required.is_(True))
+            q = q.filter(or_(*visible_to_user))
+        if str(params.get("view") or "").lower() == "raised":
+            q = q.filter(Deployment.requester_id == user.id)
+        if params.get("component"):
+            q = q.filter(Deployment.component == params["component"])
+        if params.get("app"):
+            q = q.filter(func.lower(Deployment.project) == str(params["app"]).lower())
+        page_rows = (
+            q.order_by(model.created_at.desc(), model.id.desc())
+            .offset(offset)
+            .limit(limit + 1)
+            .all()
+        )
+        has_more = len(page_rows) > limit
+        rows = page_rows[:limit]
+    else:
+        rows = q.order_by(model.created_at.desc()).all()
+
+    if rtype == "DEPLOYMENT" and mine_only and not paginated_deployments:
+        rows = [row for row in rows if can_view_item(user, rtype, row)]
+        if str(params.get("view") or "").lower() == "raised":
+            rows = [row for row in rows if row.requester_id == user.id]
+    elif mine_only and rtype != "DEPLOYMENT":
+        rows = [row for row in rows if row.requester_id == user.id]
+    records = [_to_dict(r, rtype) for r in rows]
+    if rtype == "DEPLOYMENT" and rows:
+        requester_ids = {row.requester_id for row in rows if row.requester_id}
+        requesters = {
+            requester.id: requester
+            for requester in db.query(User).filter(User.id.in_(requester_ids)).all()
+        } if requester_ids else {}
+        for row, record in zip(rows, records):
+            requester = requesters.get(row.requester_id)
+            record["RequesterName"] = requester.name if requester else ""
+            record["RequesterEmail"] = requester.email if requester else ""
+    if paginated_deployments:
+        return {
+            "records": records,
+            "hasMore": has_more,
+            "nextOffset": offset + len(records),
+        }
+    return records
 
 
 def handle_get_record(db: Session, record_id: str, ctx: Ctx) -> dict:
@@ -610,6 +754,18 @@ def handle_get_record(db: Session, record_id: str, ctx: Ctx) -> dict:
         manager = db.get(User, obj.manager_id) if obj.manager_id else None
         record["RequesterName"] = requester.name if requester else ""
         record["ManagerName"] = manager.name if manager else ""
+    elif rtype == "DEPLOYMENT":
+        requester = db.get(User, obj.requester_id) if obj.requester_id else None
+        manager = db.get(User, obj.manager_id) if obj.manager_id else None
+        record["RequesterName"] = requester.name if requester else ""
+        record["RequesterEmail"] = requester.email if requester else ""
+        record["ManagerName"] = manager.name if manager else ""
+        record["CanTest"] = user.role == "QA" and user.id in _deployment_recipient_ids(obj)
+        record["QATesters"] = [
+            {"id": qa.id, "name": qa.name, "email": qa.email}
+            for qa in _deployment_qa_users(db, obj)
+        ]
+        record["RequiredQATests"] = _required_qa_tests(getattr(obj, "platforms", None))
     return {"record": record, "audit": get_audit_trail(db, record_id)}
 
 
@@ -768,6 +924,7 @@ def _env_var_rows(raw) -> list:
 
 MAX_WORDS_LONG = 500      # Application change details / Additional information
 MAX_WORDS_API = 250       # Third party API details (text box)
+MAX_APPLICATION_CHANGE_CHARS = 300
 MAX_DB_FILES = 10
 MAX_ENV_FILES = 3
 MAX_FILE_CHARS = 7_500_000   # ~5 MB file as a base64 data URL
@@ -780,6 +937,14 @@ def _word_count(text) -> int:
 def _check_words(text, limit: int, label: str) -> None:
     if _word_count(text) > limit:
         raise ApiError(f"{label} must be {limit} words or fewer (it has {_word_count(text)}).")
+
+
+def _validate_application_change(fields: dict, attachments: dict) -> None:
+    details = str(fields.get("applicationChangeDetails") or "").strip()
+    if len(details) > MAX_APPLICATION_CHANGE_CHARS:
+        raise ApiError(f"Application Change Details must be {MAX_APPLICATION_CHANGE_CHARS} characters or fewer.")
+    if not details and not attachments.get("appChangeFile"):
+        raise ApiError("Application Change Details are required. Enter up to 300 characters or upload a file.")
 
 
 def _clean_file(f):
@@ -837,23 +1002,90 @@ def _deployment_db_file_name(fields: dict, attachments: dict) -> str:
     return str(file_name)[:DB_CHANGE_FILE_NAME_MAX_LENGTH]
 
 
+def _normalize_deployment_platforms(raw) -> list[str]:
+    if not isinstance(raw, list):
+        raise ApiError("Select at least one deployment platform.")
+    allowed = {"WEB", "ANDROID", "IOS"}
+    platforms = []
+    for value in raw:
+        platform = str(value or "").strip().upper()
+        if platform not in allowed:
+            raise ApiError("Deployment platforms can only be Web, Android, or iOS.")
+        if platform not in platforms:
+            platforms.append(platform)
+    if not platforms:
+        raise ApiError("Select at least one deployment platform.")
+    return platforms
+
+
+def _deployment_platforms(dep) -> list[str]:
+    raw = getattr(dep, "platforms", None)
+    if not raw:
+        return []
+    try:
+        platforms = json.loads(raw)
+    except (TypeError, ValueError):
+        raise ApiError("Saved deployment platforms are invalid.")
+    return _normalize_deployment_platforms(platforms) if platforms else []
+
+
+def _deployment_testing_platforms(fields: dict, existing=None) -> list[str]:
+    if "platformTestingApplicable" in fields:
+        applicable = fields.get("platformTestingApplicable")
+        if not isinstance(applicable, bool):
+            raise ApiError("Choose whether dependent platform testing is applicable.")
+        if not applicable:
+            return []
+        return _normalize_deployment_platforms(fields.get("platforms"))
+    if "platforms" in fields:
+        raw = fields.get("platforms")
+        if isinstance(raw, list) and not raw:
+            return []
+        return _normalize_deployment_platforms(raw)
+    return _deployment_platforms(existing) if existing else []
+
+
+def _require_tagged_qa_recipient(db: Session, recipient_ids: list[str]) -> None:
+    ids = set(email_events._ids(recipient_ids))
+    if not ids or not db.query(User.id).filter(
+        User.id.in_(ids), User.role == "QA", User.active.is_(True),
+        User.status == "APPROVED", User.deleted.is_(False),
+    ).first():
+        raise ApiError("Select at least one active QA user in the deployment email To or Cc list.")
+
+
 def handle_create_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
     # Only Developers / QA / Managers raise deployment requests. DevOps
     # (engineers and admins) act on requests but never create them.
     user = require_role(ctx, REQUESTER_ROLES)
+    managers = _active_managers(db)
+    raised_by_manager = is_manager(user)
+    if not managers and not raised_by_manager:
+        raise ApiError("A deployment needs a Manager's approval, but there is no active Manager yet. "
+                       "Ask an admin to add a Manager before raising the deployment.")
     f = body.get("fields") or {}
+    platforms = _deployment_testing_platforms(f)
     _require_fields(f, [
         ("project", "Project / App"), ("component", "Frontend / Backend"),
         ("environment", "Environment"), ("dateTime", "Date & Time"),
         ("githubUrl", "GitHub Repository URL"), ("githubBranch", "GitHub Branch"),
     ])
     pr_url = _check_pull_request(f.get("environment"), f.get("pullRequestUrl"))   # PROD: required, QA: optional
-    _check_words(f.get("applicationChangeDetails"), MAX_WORDS_LONG, "Application Change Details")
     _check_words(f.get("additionalInfo"), MAX_WORDS_LONG, "Additional Information")
     att = _clean_attachments(f.get("attachments"))
+    _validate_application_change(f, att)
     att["pullRequestUrl"] = pr_url
-    att["emailToIds"] = email_events._ids(body.get("emailTo"))
-    att["emailCcIds"] = email_events._ids(body.get("emailCc"))
+    picked_to_ids = email_events._ids(body.get("emailTo"))
+    picked_cc_ids = email_events._ids(body.get("emailCc"))
+    if platforms:
+        _require_tagged_qa_recipient(db, picked_to_ids + picked_cc_ids)
+    to_ids = list(picked_to_ids)
+    cc_ids = list(picked_cc_ids)
+    if not raised_by_manager:
+        to_ids.extend(m.id for m in managers if m.id not in to_ids and m.id != user.id)
+    cc_ids = [i for i in cc_ids if i not in to_ids]
+    att["emailToIds"] = picked_to_ids
+    att["emailCcIds"] = picked_cc_ids
     if f.get("component") != "Backend":
         for k in ("dbFiles", "thirdPartyFiles", "thirdPartyPairs", "envFile", "envFiles"):
             att.pop(k, None)
@@ -889,8 +1121,10 @@ def handle_create_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
 
     conflict = find_deployment_conflict(db, f.get("project"), f.get("environment"), f.get("dateTime"))
 
+    status = "REQUESTED" if raised_by_manager else "PENDING_MANAGER"
     dep = Deployment(
         id=record_id, project=f.get("project"), component=f.get("component"),
+        platforms=json.dumps(platforms) if platforms else None,
         environment=f.get("environment"), date_time=requested_dt,
         github_url=f.get("githubUrl") or "",
         github_branch=f.get("githubBranch") or "",
@@ -908,20 +1142,35 @@ def handle_create_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
         additional_info=f.get("additionalInfo") or "",
         application_change_details=f.get("applicationChangeDetails") or "",
         attachments=json.dumps(att) if att else "",
-        requester_id=user.id, assigned_devops_id=assigned_id or None, status="REQUESTED",
+        requester_id=user.id, assigned_devops_id=assigned_id or None, status=status,
+        manager_required=True, manager_status="APPROVED" if raised_by_manager else "PENDING",
+        manager_id=user.id if raised_by_manager else None,
+        manager_at=ts if raised_by_manager else None,
+        manager_note="Raised by a Manager — Manager approval given automatically." if raised_by_manager else None,
+        email_recipients=json.dumps({"to": to_ids, "cc": cc_ids}),
+        qa_test_results=json.dumps({}) if platforms else None,
+        qa_cycle=1,
         created_by=user.email, created_at=ts, updated_by=user.email, updated_at=ts,
     )
     db.add(dep)
     db.flush()
-    log_audit(db, record_id, "CREATED", user.email, "REQUESTED")
+    log_audit(db, record_id, "CREATED", user.email, status)
+    if raised_by_manager:
+        log_audit(db, record_id, "MANAGER_APPROVED", user.email, status, "Raised by a Manager")
     if assigned_id:
         log_audit(db, record_id, "ASSIGNED", user.email, assigned_id, "Assigned on creation")
+    if status == "PENDING_MANAGER":
+        notify(db, [m.id for m in managers], "Deployment needs your approval",
+               f"{user.name} requested {dep.project or 'a deployment'} → {dep.environment or ''} ({record_id}).",
+               kind="deployment", link=f"/deployments/{record_id}", record_id=record_id, actor=user)
     notify(db, _active_user_ids(db, role="DevOps"), "New deployment request",
-           f"{user.name} requested {dep.project or 'a deployment'} → {dep.environment or ''} ({record_id}).",
+           f"{user.name} requested {dep.project or 'a deployment'} → {dep.environment or ''} ({record_id})."
+           + (" Waiting for Manager approval." if status == "PENDING_MANAGER" else ""),
            kind="deployment", link=f"/deployments/{record_id}", record_id=record_id, actor=user)
     mail_info = email_events.deployment_created(db, user, dep, f, send_email, conflict,
                                                 body.get("emailTo"), body.get("emailCc"), mandatory=True)
-    return {"record": deployment_record(dep), "conflict": conflict, "email": mail_info}
+    return {"record": deployment_record(dep), "conflict": conflict, "email": mail_info,
+            "managerApprovalRequired": status == "PENDING_MANAGER"}
 
 
 def handle_resubmit_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
@@ -933,20 +1182,35 @@ def handle_resubmit_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
         raise ApiError("Only the person who requested this deployment can edit it.")
     if dep.status != "REJECTED":
         raise ApiError("Only a rejected deployment can be edited and resubmitted.")
+    managers = _active_managers(db)
+    raised_by_manager = is_manager(user)
+    if not managers and not raised_by_manager:
+        raise ApiError("A deployment needs a Manager's approval, but there is no active Manager yet. "
+                       "Ask an admin to add a Manager before resubmitting.")
     send_email = _email_choice(body)
     fields = body.get("fields") or {}
+    platforms = _deployment_testing_platforms(fields, dep)
     _require_fields(fields, [
         ("project", "Project / App"), ("component", "Frontend / Backend"),
         ("environment", "Environment"), ("dateTime", "Date & Time"),
         ("githubUrl", "GitHub Repository URL"), ("githubBranch", "GitHub Branch"),
     ])
     pr_url = _check_pull_request(fields.get("environment"), fields.get("pullRequestUrl"))   # PROD: required, QA: optional
-    _check_words(fields.get("applicationChangeDetails"), MAX_WORDS_LONG, "Application Change Details")
     _check_words(fields.get("additionalInfo"), MAX_WORDS_LONG, "Additional Information")
     attachments = _clean_attachments(fields.get("attachments"))
+    _validate_application_change(fields, attachments)
     attachments["pullRequestUrl"] = pr_url
-    attachments["emailToIds"] = email_events._ids(body.get("emailTo"))
-    attachments["emailCcIds"] = email_events._ids(body.get("emailCc"))
+    picked_to_ids = email_events._ids(body.get("emailTo"))
+    picked_cc_ids = email_events._ids(body.get("emailCc"))
+    if platforms:
+        _require_tagged_qa_recipient(db, picked_to_ids + picked_cc_ids)
+    to_ids = list(picked_to_ids)
+    cc_ids = list(picked_cc_ids)
+    if not raised_by_manager:
+        to_ids.extend(m.id for m in managers if m.id not in to_ids and m.id != user.id)
+    cc_ids = [i for i in cc_ids if i not in to_ids]
+    attachments["emailToIds"] = picked_to_ids
+    attachments["emailCcIds"] = picked_cc_ids
     if fields.get("component") != "Backend":
         for key in ("dbFiles", "thirdPartyFiles", "thirdPartyPairs", "envFile", "envFiles"):
             attachments.pop(key, None)
@@ -976,6 +1240,7 @@ def handle_resubmit_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
     previous = dep.status
     dep.project = fields.get("project")
     dep.component = fields.get("component")
+    dep.platforms = json.dumps(platforms) if platforms else None
     dep.environment = fields.get("environment")
     dep.date_time = requested_dt
     dep.github_url = fields.get("githubUrl") or ""
@@ -994,7 +1259,15 @@ def handle_resubmit_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
     dep.application_change_details = fields.get("applicationChangeDetails") or ""
     dep.additional_info = fields.get("additionalInfo") or ""
     dep.attachments = json.dumps(attachments) if attachments else ""
-    dep.status = "REQUESTED"
+    dep.status = "REQUESTED" if raised_by_manager else "PENDING_MANAGER"
+    dep.manager_required = True
+    dep.manager_status = "APPROVED" if raised_by_manager else "PENDING"
+    dep.manager_id = user.id if raised_by_manager else None
+    dep.manager_at = now() if raised_by_manager else None
+    dep.manager_note = "Resubmitted by a Manager — approval given automatically." if raised_by_manager else None
+    dep.email_recipients = json.dumps({"to": to_ids, "cc": cc_ids})
+    dep.qa_test_results = json.dumps({}) if platforms else None
+    dep.qa_cycle = 1
     dep.rejection_reason = ""
     dep.failure_reason = ""
     dep.rollback_reason = ""
@@ -1003,15 +1276,21 @@ def handle_resubmit_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
     dep.updated_by = user.email
     dep.updated_at = now()
 
-    log_audit(db, dep.id, "RESUBMITTED", user.email, "REQUESTED", "", previous)
+    log_audit(db, dep.id, "RESUBMITTED", user.email, dep.status, "", previous)
+    if dep.status == "PENDING_MANAGER":
+        notify(db, [m.id for m in managers], "Deployment needs your approval",
+               f"{user.name} resubmitted {dep.project or 'a deployment'} → {dep.environment or ''} ({dep.id}).",
+               kind="deployment", link=f"/deployments/{dep.id}", record_id=dep.id, actor=user)
     notify(db, _active_user_ids(db, role="DevOps"), "Deployment request resubmitted",
-           f"{user.name} resubmitted {dep.project or 'a deployment'} → {dep.environment or ''} ({dep.id}).",
+           f"{user.name} resubmitted {dep.project or 'a deployment'} → {dep.environment or ''} ({dep.id})."
+           + (" Waiting for Manager approval." if dep.status == "PENDING_MANAGER" else ""),
            kind="deployment", link=f"/deployments/{dep.id}", record_id=dep.id, actor=user)
     mail_info = email_events.deployment_created(
         db, user, dep, fields, send_email, conflict, body.get("emailTo"), body.get("emailCc"),
         mandatory=True, resubmitted=True
     )
-    return {"record": deployment_record(dep), "conflict": conflict, "email": mail_info}
+    return {"record": deployment_record(dep), "conflict": conflict, "email": mail_info,
+            "managerApprovalRequired": dep.status == "PENDING_MANAGER"}
 
 
 def handle_update_deployment_status(db: Session, body: dict, ctx: Ctx) -> dict:
@@ -1020,11 +1299,29 @@ def handle_update_deployment_status(db: Session, body: dict, ctx: Ctx) -> dict:
     dep = db.get(Deployment, record_id)
     if not dep:
         raise ApiError("Deployment not found.")
+    if dep.manager_required and dep.manager_status != "APPROVED":
+        raise ApiError("This deployment is waiting for a Manager's approval.")
     if not dep.assigned_devops_id:
         raise ApiError("Assign this deployment to a DevOps engineer before changing its status.")
     if not is_admin(user) and dep.assigned_devops_id != user.id:
         raise ApiError("Only the assigned DevOps engineer or a DevOps admin can change this deployment's status.")
     current = dep.status
+    platforms = _deployment_platforms(dep)
+    has_qa_workflow = bool(platforms)
+
+    if has_qa_workflow and new_status == "COMPLETED_SUCCESS":
+        raise ApiError("A platform deployment can only be marked successful by its tagged QA tester after all checks pass.")
+    if new_status == "DEPLOYED" and not has_qa_workflow:
+        raise ApiError("Deploy Completed is only available for platform-based deployments.")
+    if new_status == "DEPLOYED":
+        if current != "IN_PROGRESS":
+            raise ApiError("Deploy Completed is only available while a deployment is in progress.")
+        if not _deployment_qa_users(db, dep):
+            raise ApiError("This deployment has no active tagged QA testers. Update the recipients before completing deployment.")
+    if current in ("DEPLOYED", "TESTING"):
+        raise ApiError("Only tagged QA users can start testing or complete a platform deployment.")
+    if current == "REDEPLOYMENT_NEEDED" and new_status != "IN_PROGRESS":
+        raise ApiError("The assigned DevOps engineer must start the redeployment before QA can test again.")
 
     if new_status == "REJECTED" and not reason:
         raise ApiError("Rejection reason is mandatory.")
@@ -1046,7 +1343,18 @@ def handle_update_deployment_status(db: Session, body: dict, ctx: Ctx) -> dict:
             and not email_events._ids(body.get("emailTo"))):
         raise ApiError("Select at least one 'To' email recipient.")
 
+    restarting_redeployment = current == "REDEPLOYMENT_NEEDED" and new_status == "IN_PROGRESS"
+    completing_redeployment = (
+        current == "IN_PROGRESS"
+        and new_status == "DEPLOYED"
+        and max(1, int(dep.qa_cycle or 1)) > 1
+    )
     dep.status = new_status
+    if restarting_redeployment:
+        dep.qa_cycle = max(1, int(dep.qa_cycle or 1)) + 1
+        dep.resolved_by = None
+        dep.resolved_at = None
+        dep.failure_reason = ""
     dep.updated_by = user.email
     dep.updated_at = now()
     if new_status == "REJECTED":
@@ -1065,12 +1373,171 @@ def handle_update_deployment_status(db: Session, body: dict, ctx: Ctx) -> dict:
         msg += f" Reason: {reason}"
     notify(db, [dep.requester_id, dep.assigned_devops_id], f"Deployment {_label(new_status).lower()}",
            msg, kind="deployment", link=f"/deployments/{record_id}", record_id=record_id, actor=user)
+    if new_status == "DEPLOYED":
+        qa_users = _deployment_qa_users(db, dep)
+        notify(db, [qa.id for qa in qa_users], "Deployment ready for QA testing",
+               f"{dep.project or 'Deployment'} ({dep.id}) is deployed to {dep.environment or 'the selected environment'} and ready for testing.",
+               kind="deployment", link=f"/deployments/{record_id}", record_id=record_id, actor=user)
+    if completing_redeployment:
+        email_events.deployment_redeployment_completed(db, user, dep)
+    if restarting_redeployment:
+        qa_users = _deployment_qa_users(db, dep)
+        notify(db, [qa.id for qa in qa_users], "Redeployment started",
+               f"{user.name} started redeployment cycle {dep.qa_cycle} for {dep.project or 'deployment'} ({dep.id}).",
+               kind="deployment", link=f"/deployments/{record_id}", record_id=record_id, actor=user)
     if new_status == "APPROVED" and current != "APPROVED":
         email_events.deployment_acknowledged(db, user, dep)
     # Status-change email is queued and sent only after the transaction commits.
     email_events.deployment_outcome(db, user, dep, new_status, reason, body.get("sendEmail") is not False,
                                     body.get("emailTo"), body.get("emailCc"))
     return {"id": record_id, "newStatus": new_status}
+
+
+def handle_request_deployment_redeployment(db: Session, body: dict, ctx: Ctx) -> dict:
+    dep = db.get(Deployment, body.get("id"))
+    if not dep or getattr(dep, "deleted", False):
+        raise ApiError("Deployment not found.")
+    user = _require_deployment_qa(db, dep, ctx)
+    platforms = _deployment_platforms(dep)
+    if not platforms:
+        raise ApiError("This deployment does not require platform testing.")
+    if dep.status != "TESTING":
+        raise ApiError("A redeployment can only be requested while QA testing is in progress.")
+    results = _qa_test_attempts(dep)
+    cycle = max(1, int(dep.qa_cycle or 1))
+    failed_checks = []
+    for check in _required_qa_tests(platforms):
+        attempts = results.get(check["key"]) or []
+        if not attempts:
+            continue
+        latest = attempts[-1]
+        if (
+            latest.get("result") == "FAILED"
+            and int(latest.get("cycle", 1) or 1) == cycle
+        ):
+            failed_checks.append({
+                "label": check["label"],
+                "reason": str(latest.get("reason") or "").strip(),
+            })
+    if not failed_checks:
+        raise ApiError("Record a failed QA check with its reason before requesting redeployment.")
+
+    previous = dep.status
+    dep.status = "REDEPLOYMENT_NEEDED"
+    dep.updated_by = user.email
+    dep.updated_at = now()
+    log_audit(db, dep.id, "REDEPLOYMENT_REQUESTED", user.email, dep.status,
+              "QA requested a redeployment after a failed check.", previous)
+    qa_users = _deployment_qa_users(db, dep)
+    notify(db, [dep.requester_id, dep.assigned_devops_id] + [qa.id for qa in qa_users],
+           "QA requested a redeployment",
+           f"{user.name} requested a redeployment for {dep.project or 'deployment'} ({dep.id}). Review the QA failures and start redeployment.",
+           kind="deployment", link=f"/deployments/{dep.id}", record_id=dep.id, actor=user)
+    email_events.deployment_redeployment_requested(db, user, dep, failed_checks)
+    return {"id": dep.id, "newStatus": dep.status}
+
+
+def handle_start_deployment_testing(db: Session, body: dict, ctx: Ctx) -> dict:
+    dep = db.get(Deployment, body.get("id"))
+    if not dep or getattr(dep, "deleted", False):
+        raise ApiError("Deployment not found.")
+    user = _require_deployment_qa(db, dep, ctx)
+    if not _deployment_platforms(dep):
+        raise ApiError("This deployment does not use the platform QA workflow.")
+    if dep.status != "DEPLOYED":
+        raise ApiError("QA testing can only start after DevOps marks deployment completed.")
+    dep.status = "TESTING"
+    dep.updated_by = user.email
+    dep.updated_at = now()
+    log_audit(db, dep.id, "QA_TESTING_STARTED", user.email, "TESTING", "", "DEPLOYED")
+    _notify_deployment_qa_participants(
+        db, dep, "QA testing started",
+        f"{user.name} started QA testing for {dep.project or 'deployment'} ({dep.id}).", user
+    )
+    return {"id": dep.id, "newStatus": dep.status}
+
+
+def handle_record_deployment_test(db: Session, body: dict, ctx: Ctx) -> dict:
+    dep = db.get(Deployment, body.get("id"))
+    if not dep or getattr(dep, "deleted", False):
+        raise ApiError("Deployment not found.")
+    user = _require_deployment_qa(db, dep, ctx)
+    if dep.status != "TESTING":
+        raise ApiError("Test results can only be recorded while QA testing is in progress.")
+
+    key = str(body.get("testKey") or "").strip()
+    test = next((item for item in _required_qa_tests(_deployment_platforms(dep)) if item["key"] == key), None)
+    if not test:
+        raise ApiError("Select a valid test for one of this deployment's platforms.")
+    result = str(body.get("result") or "").strip().upper()
+    if result not in ("PASSED", "FAILED"):
+        raise ApiError("A test result must be Passed or Not working.")
+    reason = str(body.get("reason") or "").strip()
+    if result == "FAILED" and not reason:
+        raise ApiError("Enter a reason when a test is not working.")
+    if len(reason) > 1000:
+        raise ApiError("The test reason must be 1000 characters or fewer.")
+
+    results = _qa_test_attempts(dep)
+    attempts = results.setdefault(key, [])
+    attempt = {
+        "result": result,
+        "reason": reason,
+        "cycle": max(1, int(dep.qa_cycle or 1)),
+        "performedBy": user.email,
+        "performedByName": user.name,
+        "at": now().isoformat(),
+    }
+    attempts.append(attempt)
+    dep.qa_test_results = json.dumps(results)
+    dep.updated_by = user.email
+    dep.updated_at = now()
+    log_audit(
+        db, dep.id, "QA_TEST_RESULT", user.email,
+        f"{test['label']}: {result}", reason, ""
+    )
+    _notify_deployment_qa_participants(
+        db, dep, f"QA test {result.lower()}",
+        f"{user.name} marked {test['label']} as {result.lower()} for {dep.id}."
+        + (f" Reason: {reason}" if reason else ""), user
+    )
+    return {"id": dep.id, "testKey": key, "attempt": attempt}
+
+
+def handle_complete_deployment_testing(db: Session, body: dict, ctx: Ctx) -> dict:
+    dep = db.get(Deployment, body.get("id"))
+    if not dep or getattr(dep, "deleted", False):
+        raise ApiError("Deployment not found.")
+    user = _require_deployment_qa(db, dep, ctx)
+    if dep.status != "TESTING":
+        raise ApiError("QA testing must be in progress before it can be completed.")
+    required = _required_qa_tests(_deployment_platforms(dep))
+    if not required:
+        raise ApiError("No QA checks are configured for this deployment. Ask an admin to review its platform settings.")
+    results = _qa_test_attempts(dep)
+    incomplete = [
+        item["label"] for item in required
+        if not results.get(item["key"])
+        or results[item["key"]][-1].get("result") != "PASSED"
+        or int(results[item["key"]][-1].get("cycle", 1) or 1) != max(1, int(dep.qa_cycle or 1))
+    ]
+    if incomplete:
+        raise ApiError("Every required QA check must pass before completion: " + ", ".join(incomplete))
+
+    previous = dep.status
+    dep.status = "COMPLETED_SUCCESS"
+    dep.resolved_by = user.email
+    dep.resolved_at = now()
+    dep.updated_by = user.email
+    dep.updated_at = dep.resolved_at
+    log_audit(db, dep.id, "QA_TESTING_COMPLETED", user.email, dep.status, "", previous)
+    _notify_deployment_qa_participants(
+        db, dep, "Deployment testing successful",
+        f"{user.name} completed all required QA checks for {dep.project or 'deployment'} ({dep.id}).",
+        user
+    )
+    email_events.deployment_outcome(db, user, dep, dep.status, None)
+    return {"id": dep.id, "newStatus": dep.status}
 
 
 def handle_reassign_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
@@ -1082,6 +1549,8 @@ def handle_reassign_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
     dep = db.get(Deployment, record_id)
     if not dep:
         raise ApiError("Deployment not found.")
+    if dep.manager_required and dep.manager_status != "APPROVED":
+        raise ApiError("This deployment is waiting for a Manager's approval.")
     selected = next((u for u in active_devops_users(db) if u["id"] == new_devops_id), None)
     if not selected:
         raise ApiError("Selected DevOps user is not active or approved.")
@@ -1333,6 +1802,83 @@ def handle_manager_decide_access(db: Session, body: dict, ctx: Ctx) -> dict:
     cc_ids = body.get("emailCc") if email_events._ids(body.get("emailTo")) else stored["cc"]
     mail_info = email_events.access_manager_decision(db, manager, acc, decision, reason, requester, to_ids, cc_ids)
     return {"record": access_record(acc), "email": mail_info}
+
+
+def handle_list_manager_deployment_approvals(db: Session, params: dict, ctx: Ctx) -> list[dict]:
+    """Manager dashboard: every deployment awaiting or already decided by a Manager."""
+    require_manager(ctx)
+    q = db.query(Deployment).filter(Deployment.manager_required.is_(True))
+    status = str(params.get("managerStatus") or "").upper()
+    if status in ("PENDING", "APPROVED", "REJECTED"):
+        q = q.filter(Deployment.manager_status == status)
+    rows = q.order_by(Deployment.created_at.desc()).all()
+    ids = {r.requester_id for r in rows} | {r.manager_id for r in rows if r.manager_id}
+    names = {u.id: u.name for u in db.query(User).filter(User.id.in_(ids)).all()} if ids else {}
+    out = []
+    for row in rows:
+        rec = deployment_record(row, with_file=False)
+        rec["RequesterName"] = names.get(row.requester_id, row.requester_id or "")
+        rec["ManagerName"] = names.get(row.manager_id, "") if row.manager_id else ""
+        out.append(rec)
+    return out
+
+
+def handle_manager_decide_deployment(db: Session, body: dict, ctx: Ctx) -> dict:
+    """A Manager approves or rejects a deployment before DevOps can act on it."""
+    manager = require_manager(ctx)
+    dep = db.get(Deployment, body.get("deploymentId") or body.get("id"))
+    if not dep:
+        raise ApiError("Deployment not found.")
+    if not dep.manager_required:
+        raise ApiError("This deployment does not need Manager approval.")
+    if dep.status != "PENDING_MANAGER" or dep.manager_status != "PENDING":
+        raise ApiError("This deployment has already been decided by a Manager.")
+    if dep.requester_id == manager.id:
+        raise ApiError("You cannot approve your own deployment request.")
+
+    decision = str(body.get("decision") or "").upper()
+    reason = str(body.get("note") or body.get("reason") or "").strip()
+    if decision not in ("APPROVE", "REJECT"):
+        raise ApiError("Decision must be APPROVE or REJECT.")
+    if decision == "REJECT" and not reason:
+        raise ApiError("Rejection reason is mandatory.")
+    if len(reason) > 500:
+        raise ApiError("Comment must be 500 characters or fewer.")
+
+    ts = now()
+    previous = dep.status
+    dep.manager_id = manager.id
+    dep.manager_at = ts
+    dep.manager_note = reason
+    dep.updated_by = manager.email
+    dep.updated_at = ts
+    requester = db.get(User, dep.requester_id) if dep.requester_id else None
+    summary = f"{dep.id} ({dep.project or ''} / {dep.environment or ''})"
+    if decision == "APPROVE":
+        dep.manager_status = "APPROVED"
+        dep.status = "REQUESTED"
+        log_audit(db, dep.id, "MANAGER_APPROVED", manager.email, "REQUESTED", reason, previous)
+        notify(db, _active_user_ids(db, role="DevOps"), "Manager approved a deployment request",
+               f"{manager.name} approved {summary}. It is ready for an admin to assign.",
+               kind="deployment", link=f"/deployments/{dep.id}", record_id=dep.id, actor=manager)
+        notify(db, [dep.requester_id], "Manager approved your deployment request",
+               f"{manager.name} approved {summary}. An admin will assign a DevOps engineer.",
+               kind="deployment", link=f"/deployments/{dep.id}", record_id=dep.id, actor=manager)
+    else:
+        dep.manager_status = "REJECTED"
+        dep.status = "REJECTED"
+        dep.rejection_reason = reason
+        log_audit(db, dep.id, "MANAGER_REJECTED", manager.email, "REJECTED", reason, previous)
+        notify(db, [dep.requester_id], "Manager rejected your deployment request",
+               f"{manager.name} rejected {summary}. Reason: {reason}",
+               kind="deployment", link=f"/deployments/{dep.id}", record_id=dep.id, actor=manager)
+    notify(db, [m.id for m in _active_managers(db)], f"Deployment request {decision.lower()}d",
+           f"{manager.name} {decision.lower()}d {summary}.",
+           kind="deployment", link=f"/deployments/{dep.id}", record_id=dep.id, actor=manager)
+    mail_info = email_events.deployment_manager_decision(db, manager, dep, decision, reason)
+    rec = deployment_record(dep)
+    rec["RequesterName"] = requester.name if requester else (dep.requester_id or "")
+    return {"record": rec, "email": mail_info}
 
 
 def handle_update_access_status(db: Session, body: dict, ctx: Ctx) -> dict:

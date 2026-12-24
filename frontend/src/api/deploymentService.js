@@ -10,6 +10,14 @@ export const deploymentService = {
     return api.get('listRecords', { type: 'DEPLOYMENT', ...params });
   },
 
+  listManagerApprovals() {
+    return api.get('listManagerDeploymentApprovals');
+  },
+
+  managerDecide(deploymentId, decision, note = '') {
+    return api.post('managerDecideDeployment', { deploymentId, decision, note });
+  },
+
   get(id) {
     return api.get('getRecord', { id });
   },
@@ -33,6 +41,22 @@ export const deploymentService = {
       body.emailCc = cc || [];
     }
     return api.post('updateDeploymentStatus', body);
+  },
+
+  startTesting(id) {
+    return api.post('startDeploymentTesting', { id });
+  },
+
+  recordTest(id, testKey, result, reason = '') {
+    return api.post('recordDeploymentTest', { id, testKey, result, reason });
+  },
+
+  completeTesting(id) {
+    return api.post('completeDeploymentTesting', { id });
+  },
+
+  requestRedeployment(id) {
+    return api.post('requestDeploymentRedeployment', { id });
   },
 
   updateDetails(id, fields) {

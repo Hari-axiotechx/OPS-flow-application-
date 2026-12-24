@@ -22,7 +22,6 @@ import { voiceForms } from '../voice/voiceForms';
 import { formatIndiaDateTime, indiaDateInputValue, parseIndiaDateTimeInput } from '../utils/indiaTime';
 
 const STATUS_FILTERS = [
-  'ALL',
   'PENDING_MANAGER',
   'REQUESTED',
   'APPROVED',
@@ -126,6 +125,9 @@ export default function AccessRequests() {
   }, [params]);
 
   const appFilter = params.get('app') || '';
+  const selectedStatus = statusFilter.selected.length > 1
+    ? '__multiple__'
+    : statusFilter.selected[0] || '';
   function changeApp(value) {
     const next = new URLSearchParams(params);
     if (value) next.set('app', value);
@@ -196,27 +198,23 @@ export default function AccessRequests() {
         </Button>
       </div>
 
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {STATUS_FILTERS.map(s => (
-          <button
-            key={s}
-            onClick={() => statusFilter.toggle(s)}
-            className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors
-            ${
-              statusFilter.isActive(s)
-                ? 'bg-ink-900 text-white border-ink-900'
-                : 'bg-white text-ink-600 border-ink-200 hover:bg-ink-50'
-            }`}
-          >
-            {s === 'ALL' ? 'All' : s === 'PENDING_MANAGER' ? 'MANAGER PENDING' : s.replaceAll('_', ' ')}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center gap-2 pb-1">
+        <select
+          value={selectedStatus}
+          onChange={(e) => statusFilter.setStatus(e.target.value)}
+          aria-label="Filter by status"
+          className="min-w-40 px-3 py-2 rounded-lg text-sm font-medium border border-ink-200 bg-white text-ink-700 focus:outline-none focus:border-brand-500"
+        >
+          <option value="">All statuses</option>
+          {statusFilter.selected.length > 1 && <option value="__multiple__" disabled>Multiple statuses (saved filter)</option>}
+          {STATUS_FILTERS.map(status => <option key={status} value={status}>{status === 'PENDING_MANAGER' ? 'Manager pending' : status.replaceAll('_', ' ')}</option>)}
+        </select>
         <select
           value={appFilter}
           onChange={(e) => changeApp(e.target.value)}
           aria-label="Filter by application"
           title="Filter by application"
-          className="shrink-0 ml-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-ink-200 bg-white text-ink-600 hover:bg-ink-50 focus:outline-none focus:border-brand-500"
+          className="min-w-48 px-3 py-2 rounded-lg text-sm font-medium border border-ink-200 bg-white text-ink-700 focus:outline-none focus:border-brand-500"
         >
           <option value="">All applications</option>
           {appOptions.map((application) => (

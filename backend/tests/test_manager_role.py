@@ -65,6 +65,11 @@ check("admin can create a Manager user", r["user"]["role"] == "Manager"); db.com
 newmgr = db.get(models.User, r["user"]["id"]); newmgr.active = False; db.commit()   # keep the rest simple
 
 print("== Read Only: normal flow, no Manager ==")
+email_access = logic.handle_create_access(db, {"fields": ACCESS, "emailTo": ["USR-2"]}, ctx(dev))
+access_request_mail = pending()
+check("access request is sent inline and always copies active admins",
+      len(access_request_mail) == 1 and access_request_mail[0].send_inline
+      and "hari@axiotechx.com" in addrs(access_request_mail[0].cc))
 ro = logic.handle_create_access(db, {"fields": ACCESS, "emailTo": ["USR-1"]}, ctx(dev)); db.commit()
 mails = pending()
 check("Read Only starts as REQUESTED", ro["record"]["Status"] == "REQUESTED")
@@ -153,13 +158,20 @@ print("== no active Manager ==")
 mgr.active = False; mgr2.active = False; db.commit()
 raises("R/W is refused when nobody can approve it",
        lambda: logic.handle_create_access(db, {"fields": RW, "emailTo": ["USR-1"]}, ctx(dev)), "no active Manager")
+raises("deployment is refused when nobody can approve it",
+       lambda: logic.handle_create_deployment(db, {"fields": {}, "emailTo": ["USR-1"]}, ctx(dev)), "no active Manager")
 mgr.active = True; mgr2.active = True; db.commit()
 
 print("== Manager raises deployments / AWS issues like a Developer ==")
 DEP = {"project": "PG-Desk", "component": "Frontend", "environment": "QA", "dateTime": "2030-01-01T10:00",
-       "githubUrl": "https://github.com/axiotechx/x", "githubBranch": "main"}
+       "githubUrl": "https://github.com/axiotechx/x", "githubBranch": "main",
+       "applicationChangeDetails": "Deploy the reviewed application changes."}
 d = logic.handle_create_deployment(db, {"fields": DEP, "emailTo": ["USR-1"]}, ctx(mgr)); db.commit(); pending()
 check("Manager can raise a deployment", d["record"]["Status"] == "REQUESTED")
+deployment_rows = logic.handle_list_records(db, {"type": "DEPLOYMENT"}, ctx(eng))
+check("deployment list includes requester name and email",
+      deployment_rows[0]["RequesterName"] == "Mona Manager"
+      and deployment_rows[0]["RequesterEmail"] == "mona@axiotechx.com")
 dep = db.get(models.Deployment, d["record"]["Record ID"])
 dep.assigned_devops_id = "USR-2"; db.commit()
 for st in ("APPROVED", "IN_PROGRESS"):
@@ -168,6 +180,60 @@ logic.handle_update_deployment_status(db, {"id": dep.id, "newStatus": "COMPLETED
 mails = pending()
 check("deployment outcome mail reaches the requester even if not picked",
       "mona@axiotechx.com" in everyone(mails[-1]), everyone(mails[-1]))
+
+print("== Developer deployment needs Manager approval ==")
+dev_dep_result = logic.handle_create_deployment(
+    db, {"fields": {**DEP, "dateTime": "2030-02-01T10:00"}, "emailTo": ["USR-2"]}, ctx(dev)
+)
+dev_dep_id = dev_dep_result["record"]["Record ID"]
+dev_dep = db.get(models.Deployment, dev_dep_id)
+db.commit()
+request_mail = pending()
+check("Developer deployment waits for Manager", dev_dep.status == "PENDING_MANAGER"
+      and dev_dep.manager_status == "PENDING")
+check("request email is synchronous and reaches Manager plus admin",
+      len(request_mail) == 1 and request_mail[0].send_inline
+      and "mona@axiotechx.com" in addrs(request_mail[0].to)
+      and "hari@axiotechx.com" in addrs(request_mail[0].cc))
+check("Manager deployment approval list contains pending request",
+      dev_dep_id in [r["Record ID"] for r in logic.handle_list_manager_deployment_approvals(
+          db, {"managerStatus": "PENDING"}, ctx(mgr))])
+raises("DevOps cannot change status before Manager approval",
+       lambda: logic.handle_update_deployment_status(
+           db, {"id": dev_dep_id, "newStatus": "APPROVED"}, ctx(admin)), "Manager")
+raises("admin cannot assign before Manager approval",
+       lambda: logic.handle_reassign_deployment(
+           db, {"id": dev_dep_id, "newDevOpsId": eng.id}, ctx(admin)), "Manager")
+approval = logic.handle_manager_decide_deployment(
+    db, {"deploymentId": dev_dep_id, "decision": "APPROVE", "note": "Approved for release"}, ctx(mgr)
+)
+db.commit()
+approval_mail = pending()
+check("Manager approval moves deployment to DevOps queue",
+      approval["record"]["Status"] == "REQUESTED" and approval["record"]["ManagerStatus"] == "APPROVED")
+check("Manager decision email reaches requester, Manager, and admin",
+      len(approval_mail) == 1 and approval_mail[0].send_inline
+      and {"hari@axiotechx.com", "keshava@axiotechx.com", "mona@axiotechx.com"}
+      <= everyone(approval_mail[0]))
+logic.handle_reassign_deployment(db, {"id": dev_dep_id, "newDevOpsId": eng.id}, ctx(admin))
+logic.handle_update_deployment_status(db, {"id": dev_dep_id, "newStatus": "APPROVED"}, ctx(eng))
+db.commit(); pending()
+check("normal DevOps workflow proceeds after Manager approval", dev_dep.status == "APPROVED")
+
+rejected_dep_result = logic.handle_create_deployment(
+    db, {"fields": {**DEP, "dateTime": "2030-03-01T10:00"}, "emailTo": ["USR-1"]}, ctx(qa)
+)
+rejected_dep_id = rejected_dep_result["record"]["Record ID"]
+db.commit()
+pending()
+rejected_decision = logic.handle_manager_decide_deployment(
+    db, {"deploymentId": rejected_dep_id, "decision": "REJECT", "note": "Not ready"}, ctx(mgr2)
+)
+db.commit(); pending()
+check("Manager rejection closes deployment and records reason",
+      rejected_decision["record"]["Status"] == "REJECTED"
+      and rejected_decision["record"]["ManagerStatus"] == "REJECTED"
+      and rejected_decision["record"]["ManagerNote"] == "Not ready")
 
 aws = logic.handle_create_aws_issue(db, {"fields": {"project": "PG-Desk", "service": "RDS", "errorMessage": "Timeout",
                                                     "impact": "Down"}, "emailTo": ["USR-1"]}, ctx(mgr)); db.commit(); pending()

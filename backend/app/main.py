@@ -9,9 +9,11 @@ VITE_API_URL at this server (see frontend/.env.example) instead of the
 old /exec URL.
 """
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Request, Depends
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.concurrency import run_in_threadpool
@@ -22,7 +24,7 @@ from .config import settings
 from .auth_helpers import authenticate
 from .errors import ApiError
 from .seed import run_seed
-from . import logic, mailer, voice, voice_form, voice_stt, llm
+from . import logic, mailer, voice, voice_form, voice_stt, llm, catalog
 
 app = FastAPI(title="OPSFlow API")
 
@@ -69,6 +71,8 @@ def _err(message: str):
 
 
 GET_ACTIONS = {
+    "listCatalog": catalog.list_catalog,
+    "catalogAdminPeople": catalog.admin_people,
     "ping": lambda db, params, ctx: {"ok": True, "time": logic.now().isoformat()},
     "bootstrap": lambda db, params, ctx: logic.handle_bootstrap(db, ctx),
     "listRecords": lambda db, params, ctx: logic.handle_list_records(db, params, ctx),
@@ -80,11 +84,21 @@ GET_ACTIONS = {
     "getConfig": lambda db, params, ctx: logic.handle_get_config_for_user(db, ctx),
     "listNotifications": lambda db, params, ctx: logic.handle_list_notifications(db, params, ctx),
     "listApplications": lambda db, params, ctx: logic.handle_list_applications(db, ctx),
-    # Manager dashboard: every Read / Write access request (waiting + decided).
+    # Manager dashboard: all access and deployment approvals (waiting + decided).
     "listManagerApprovals": lambda db, params, ctx: logic.handle_list_manager_approvals(db, params, ctx),
+    "listManagerDeploymentApprovals": lambda db, params, ctx: logic.handle_list_manager_deployment_approvals(db, params, ctx),
 }
 
 POST_ACTIONS = {
+    "catalogSaveTool": catalog.save_tool,
+    "catalogSaveVersion": catalog.save_version,
+    "catalogArchiveTool": catalog.archive_tool,
+    "catalogSaveAssignment": catalog.save_assignment,
+    "catalogSetMaintainer": catalog.set_maintainer,
+    "catalogSetLevel": catalog.set_level,
+    "catalogSetStatus": catalog.set_status,
+    "catalogDownload": catalog.download,
+    "catalogPrepareUpload": catalog.prepare_upload,
     "register": lambda db, body, ctx: logic.handle_register(db, body),
     "login": lambda db, body, ctx: logic.handle_login(db, body),
     "requestPasswordReset": lambda db, body, ctx: logic.handle_request_password_reset(db, body),
@@ -95,6 +109,10 @@ POST_ACTIONS = {
     "resubmitDeployment": lambda db, body, ctx: logic.handle_resubmit_deployment(db, body, ctx),
     "updateDeploymentStatus": lambda db, body, ctx: logic.handle_update_deployment_status(db, body, ctx),
     "updateDeployment": lambda db, body, ctx: logic.handle_update_deployment(db, body, ctx),
+    "startDeploymentTesting": lambda db, body, ctx: logic.handle_start_deployment_testing(db, body, ctx),
+    "recordDeploymentTest": lambda db, body, ctx: logic.handle_record_deployment_test(db, body, ctx),
+    "completeDeploymentTesting": lambda db, body, ctx: logic.handle_complete_deployment_testing(db, body, ctx),
+    "requestDeploymentRedeployment": lambda db, body, ctx: logic.handle_request_deployment_redeployment(db, body, ctx),
     # Assigning a deployment is Admin-only (see handle_reassign_deployment).
     # DevOps users have no assignment power — the old "request reassignment"
     # route that let a DevOps user hand a deployment to someone else has
@@ -103,8 +121,9 @@ POST_ACTIONS = {
 
     "createAccess": lambda db, body, ctx: logic.handle_create_access(db, body, ctx),
     "updateAccessStatus": lambda db, body, ctx: logic.handle_update_access_status(db, body, ctx),
-    # Manager approves / rejects a Read / Write access request (before any admin can act on it).
+    # Manager approval decisions for access and deployment requests.
     "managerDecideAccess": lambda db, body, ctx: logic.handle_manager_decide_access(db, body, ctx),
+    "managerDecideDeployment": lambda db, body, ctx: logic.handle_manager_decide_deployment(db, body, ctx),
 
     "createIssue": lambda db, body, ctx: logic.handle_create_issue(db, body, ctx),
     "updateIssue": lambda db, body, ctx: logic.handle_update_issue(db, body, ctx),
@@ -157,6 +176,9 @@ def _run(handler, db: Session, args: dict, ctx):
     except Exception as e:  # pragma: no cover - safety net, mirrors original catch-all
         db.rollback()
         mailer.discard_pending(db)
+        if getattr(handler, "__module__", "") == catalog.__name__:
+            logging.getLogger(__name__).exception("Catalog action failed")
+            return _err("Catalog request failed. Check server logs and whether the catalog migrations were applied.")
         return _err(str(e))
     # The request is saved. E-mails go out only now, and a problem handing them to the sender
     # can never turn a saved request into an error.
@@ -181,9 +203,13 @@ async def api_get(request: Request, db: Session = Depends(get_db)):
         return _err(f"Unknown GET action: {action}")
 
     def work():
-        ctx = authenticate(db, params.get("token"))
+        auth = request.headers.get("Authorization", "")
+        ctx = authenticate(db, auth[7:] if auth.lower().startswith("bearer ") else params.get("token"))
         return _run(handler, db, params, ctx)
-    return await run_in_threadpool(work)
+    result = await run_in_threadpool(work)
+    if action == "listCatalog" or action.startswith("catalog"):
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    return result
 
 
 @app.post("/api")
@@ -193,15 +219,23 @@ async def api_post(request: Request, db: Session = Depends(get_db)):
         body = json.loads(raw or b"{}")
     except json.JSONDecodeError:
         return _err("Invalid request body.")
+    if not isinstance(body, dict):
+        return _err("Invalid request body.")
     action = body.get("action")
+    if not isinstance(action, str):
+        return _err("Invalid action.")
     handler = POST_ACTIONS.get(action)
     if not handler:
         return _err(f"Unknown POST action: {action}")
 
     def work():
-        ctx = authenticate(db, body.get("token"))
+        auth = request.headers.get("Authorization", "")
+        ctx = authenticate(db, auth[7:] if auth.lower().startswith("bearer ") else body.get("token"))
         return _run(handler, db, body, ctx)
-    return await run_in_threadpool(work)
+    result = await run_in_threadpool(work)
+    if action.startswith("catalog"):
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    return result
 
 
 @app.get("/health")
